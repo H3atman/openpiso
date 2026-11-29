@@ -1056,8 +1056,8 @@ _Avoid_: reseller balance, remittance due, receivable.
 
 ### Uncollected **(decided)**
 
-For one kind of **Cash Collection**, all-time sales of that kind minus the sum
-of that kind's collections — the cash the system believes is still in the coin
+For a **Coin Box Collection** or a **Voucher Cash Collection**, all-time sales
+of that kind minus the sum of that kind's collections — the cash the system believes is still in the coin
 box (or at the counter). Voucher Cash Uncollected leaves out sales made through
 a **Reseller**; those are **Reseller Uncollected**. There is no timestamp
 cut-off. See
@@ -1136,7 +1136,7 @@ Price**, who sells the cards on at **Face Value** and keeps the difference. An
 owner-kept record with a name and an optional note; it is not an **Account**,
 though it may be linked to one. Every batch with a Reseller Price names its
 Reseller. The Reseller pays the owner only for cards that have been redeemed. A
-Reseller with batches is archived, never deleted.
+Reseller is archived, never deleted.
 See [ADR-0093](adr/0093-resellers-and-reseller-collections.md).
 _Avoid_: agent, dealer, distributor, sub-vendor.
 

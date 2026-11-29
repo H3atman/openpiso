@@ -12,7 +12,7 @@ The owner sells Voucher Batches in bulk to resellers below the printed price (a 
 
 ## Decision
 
-- **A Reseller is an owner-kept record** (name, optional note), not an Account. It is archived, never deleted. Archiving only removes it from the batch picker.
+- **A Reseller is an owner-kept record** (name, optional note), not an Account. It is archived, never deleted, with or without batches. Archiving only removes it from the batch picker. The `resellers` table joins the Vouchers Backup Set beside `voucher_batches`; there is no eighth set, because restore requires exactly the existing seven.
 - **A Voucher Batch may carry a Reseller Price** per card: greater than zero, no more than the Face Value, uniform, and fixed at mint together with the Reseller it names. A Reseller Price requires a Reseller. Single vouchers have neither.
 - **The Face Value stays the card's price**: printed, exported, and the basis for points. The Reseller Price replaces it only as the amount the card adds to Voucher Sales.
 - **Recognition is unchanged**: a reseller card counts as Voucher Sales when it is redeemed (ADR-0040), on that day and at that PC. The Reseller owes only for redeemed cards.
@@ -29,6 +29,9 @@ A Reseller may be linked to at most one Account, and an Account to at most one R
 ## Consequences
 
 - Voiding a reseller batch means its unredeemed cards are never owed.
+- A reseller card that expires unredeemed is never owed either, even if the Reseller already sold it. The owner sets the expiry at mint. An expired card keeps the status `active`, so counts of outstanding cards must check expiry, not status alone.
+- The per-Account and per-PC reports sum the same revenue rows, so a customer who paid a Reseller the Face Value shows the Reseller Price as Cash Revenue on their Account report. Cash Revenue is the owner's revenue, not what the customer paid.
+- Two Cash Collection kinds now draw on Voucher Sales (Voucher Cash and Reseller), so "each kind collects exactly one sales kind" no longer holds, and the collect call's body is no longer the kind alone.
 - An owner-typed number now moves a custody figure. It cannot exceed what the system computed as owed, and it never changes Voucher Sales or Cash Revenue.
 - Voucher Sales no longer means cash the owner already holds: reseller cards are recognised before the Reseller pays.
 
