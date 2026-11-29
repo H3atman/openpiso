@@ -556,6 +556,10 @@ pub(crate) fn router(state: OwnerServerState) -> Router {
         .route("/web-admin/resellers/{id}", put(update_reseller))
         .route("/web-admin/resellers/{id}/archive", post(archive_reseller))
         .route(
+            "/web-admin/resellers/{id}/collections",
+            get(reseller_collections),
+        )
+        .route(
             "/web-admin/voucher-template",
             get(get_voucher_template).put(update_voucher_template),
         )
@@ -2187,18 +2191,22 @@ async fn cash_on_hand(
     db::cash_on_hand(&state.pool).await.map(Json)
 }
 
-/// The body carries only the kind; the amount is always server-computed.
-#[derive(Debug, Deserialize)]
-struct CollectCashInput {
-    kind: openpiso_core::report::CashCollectionKind,
-}
-
 async fn collect_cash(
     State(state): State<OwnerServerState>,
     _session: OwnerSession,
-    Json(input): Json<CollectCashInput>,
+    Json(input): Json<db::cash_collections::CollectCashInput>,
 ) -> HttpResult<db::cash_collections::CashCollection> {
-    db::collect_cash(&state.pool, input.kind).await.map(Json)
+    db::collect_cash(&state.pool, input).await.map(Json)
+}
+
+async fn reseller_collections(
+    State(state): State<OwnerServerState>,
+    _session: OwnerSession,
+    Path(id): Path<String>,
+) -> HttpResult<Vec<db::cash_collections::ResellerCollection>> {
+    db::cash_collections::reseller_collections(&state.pool, &id)
+        .await
+        .map(Json)
 }
 
 async fn sales_report_overview(
@@ -6754,8 +6762,11 @@ mod tests {
         );
         let revenue_before = summary().await;
 
-        // The amount is whatever the server computes; a client amount is ignored.
+        // The amount is whatever the server computes; a client amount is refused
+        // (ADR-0093: only a Reseller Collection carries one).
         let response = collect(serde_json::json!({ "kind": "coin_box", "amount_cents": 1 })).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = collect(serde_json::json!({ "kind": "coin_box" })).await;
         assert_eq!(response.status(), StatusCode::OK);
         let recorded = response
             .json::<serde_json::Value>()

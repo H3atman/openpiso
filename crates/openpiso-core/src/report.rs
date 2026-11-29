@@ -50,13 +50,16 @@ impl SalesKind {
     }
 }
 
-/// The two places cash piles up, and so the two kinds of Cash Collection
-/// (ADR-0091). Each kind collects exactly one [`SalesKind`].
+/// The kinds of Cash Collection (ADR-0091, ADR-0093). The coin box collects
+/// Coin Sales. Voucher Sales are split between two kinds: Voucher Cash
+/// collects the counter's share (sales without a Reseller), and a Reseller
+/// Collection records a payment of one Reseller's share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CashCollectionKind {
     CoinBox,
     VoucherCash,
+    Reseller,
 }
 
 impl CashCollectionKind {
@@ -65,13 +68,16 @@ impl CashCollectionKind {
         match self {
             Self::CoinBox => "coin_box",
             Self::VoucherCash => "voucher_cash",
+            Self::Reseller => "reseller",
         }
     }
 
+    /// The sales this kind collects from; Voucher Cash and Reseller each take
+    /// only their share of it.
     pub const fn sales_kind(self) -> SalesKind {
         match self {
             Self::CoinBox => SalesKind::Coin,
-            Self::VoucherCash => SalesKind::Voucher,
+            Self::VoucherCash | Self::Reseller => SalesKind::Voucher,
         }
     }
 }

@@ -1732,6 +1732,100 @@ mod tests {
         remove_wal_files(&path);
     }
 
+    /// A restore brings back what each Reseller owes and what they paid
+    /// (ADR-0093): Resellers, their batches and their collections.
+    #[tokio::test]
+    async fn backup_restore_round_trips_resellers_batches_and_collections() -> AppResult<()> {
+        let (pool, path) = wal_test_pool("backup-resellers").await;
+        let directory = tempfile_dir();
+        fn json(value: impl Serialize) -> serde_json::Value {
+            serde_json::to_value(value).expect("serializable")
+        }
+        let reseller = crate::db::resellers::create_reseller(
+            &pool,
+            &crate::db::resellers::ResellerInput {
+                name: "Aling Nena".to_owned(),
+                note: Some("Sari-sari store".to_owned()),
+            },
+        )
+        .await?;
+        let batch = crate::db::create_voucher_batch(
+            &pool,
+            &crate::models::CreateVoucherBatchInput {
+                prefix: "NENA".to_owned(),
+                suffix_length: None,
+                count: 2,
+                seconds_value: 600,
+                points_value_centi: 0,
+                cash_amount_cents: Some(2500),
+                expires_at: None,
+                reseller_id: Some(reseller.id.clone()),
+                reseller_price_cents: Some(1500),
+            },
+        )
+        .await?;
+        let detail = crate::db::get_voucher_batch(&pool, &batch.id).await?;
+        let buyer = crate::accounts::create(
+            &pool,
+            "backup-reseller-buyer",
+            "password",
+            crate::accounts::AccountCreator::Admin,
+            None,
+        )
+        .await?;
+        for card in &detail.vouchers {
+            crate::db::redeem_voucher(&pool, &buyer.id, "pc-01", &card.code).await?;
+        }
+        crate::db::collect_cash(
+            &pool,
+            crate::db::cash_collections::CollectCashInput {
+                kind: openpiso_core::report::CashCollectionKind::Reseller,
+                reseller_id: Some(reseller.id.clone()),
+                amount_cents: Some(1000),
+                note: Some("1st payment".to_owned()),
+            },
+        )
+        .await?;
+        let resellers_before = json(crate::db::resellers::list_resellers(&pool).await?);
+        let batch_before = json(crate::db::get_voucher_batch(&pool, &batch.id).await?);
+        let history_before =
+            json(crate::db::cash_collections::reseller_collections(&pool, &reseller.id).await?);
+        assert_eq!(resellers_before[0]["uncollected_cents"], 2000);
+
+        let artifact =
+            write_backup(&pool, &directory, BackupKind::Manual, &BackupSet::all()).await?;
+        let filename = artifact
+            .path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .expect("Backup filename")
+            .to_owned();
+        stage_restore(&pool, &directory, RestoreSource::Catalog(filename), &[]).await?;
+        pool.close().await;
+        apply_pending_restore(&path, &directory)
+            .await?
+            .expect("staged Reseller Backup should be applied");
+
+        let restored = reopen_wal_test_pool(&path).await;
+        assert_eq!(
+            json(crate::db::resellers::list_resellers(&restored).await?),
+            resellers_before
+        );
+        assert_eq!(
+            json(crate::db::get_voucher_batch(&restored, &batch.id).await?),
+            batch_before
+        );
+        assert_eq!(
+            json(crate::db::cash_collections::reseller_collections(&restored, &reseller.id).await?),
+            history_before
+        );
+
+        restored.close().await;
+        let _ = std::fs::remove_dir_all(directory);
+        remove_wal_files(&path);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn backup_restore_preserves_attendance_facts_and_frozen_dates() -> AppResult<()> {
         let (pool, path) = wal_test_pool("backup-attendance-preserve").await;

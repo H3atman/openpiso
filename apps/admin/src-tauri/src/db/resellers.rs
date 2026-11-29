@@ -26,8 +26,10 @@ pub struct Reseller {
     pub created_at: String,
     /// Cash Revenue from redeemed cards of this Reseller's batches.
     pub sales_cents: i64,
-    /// Reseller Uncollected: what this Reseller still owes. Until Reseller
-    /// Collections exist it equals `sales_cents`.
+    /// The sum of this Reseller's Reseller Collections.
+    pub collected_cents: i64,
+    /// Reseller Uncollected: what this Reseller still owes,
+    /// `sales_cents - collected_cents`.
     pub uncollected_cents: i64,
 }
 
@@ -49,6 +51,10 @@ const RESELLER_SALES: &str = "SELECT b.reseller_id, SUM(r.amount_cents) AS sales
      WHERE b.reseller_id IS NOT NULL
      GROUP BY b.reseller_id";
 
+/// Reseller Collections per Reseller. One row per Reseller with any.
+const RESELLER_COLLECTED: &str = "SELECT reseller_id, SUM(amount_cents) AS collected_cents
+     FROM cash_collections WHERE kind = 'reseller' GROUP BY reseller_id";
+
 /// Every Reseller's sales together; Voucher Cash Uncollected leaves them out.
 pub(crate) async fn all_reseller_sales_cents(conn: &mut SqliteConnection) -> AppResult<i64> {
     Ok(sqlx::query_scalar(&format!(
@@ -60,21 +66,37 @@ pub(crate) async fn all_reseller_sales_cents(conn: &mut SqliteConnection) -> App
 
 /// What all Resellers owe together, for Cash on hand.
 pub(crate) async fn total_uncollected_cents(conn: &mut SqliteConnection) -> AppResult<i64> {
-    // No Reseller Collections exist yet, so Reseller Uncollected is the sales.
-    all_reseller_sales_cents(conn).await
+    let collected: i64 = sqlx::query_scalar(&format!(
+        "SELECT COALESCE(SUM(collected_cents), 0) FROM ({RESELLER_COLLECTED})"
+    ))
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(all_reseller_sales_cents(conn).await? - collected)
 }
 
 fn select_reseller() -> String {
     format!(
         "SELECT res.id, res.name, res.note, res.archived_at, res.created_at,
-                COALESCE(s.sales_cents, 0)
-         FROM resellers res LEFT JOIN ({RESELLER_SALES}) s ON s.reseller_id = res.id"
+                COALESCE(s.sales_cents, 0), COALESCE(c.collected_cents, 0)
+         FROM resellers res
+         LEFT JOIN ({RESELLER_SALES}) s ON s.reseller_id = res.id
+         LEFT JOIN ({RESELLER_COLLECTED}) c ON c.reseller_id = res.id"
     )
 }
 
-type ResellerRow = (String, String, Option<String>, Option<String>, String, i64);
+type ResellerRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    i64,
+    i64,
+);
 
-fn from_row((id, name, note, archived_at, created_at, sales_cents): ResellerRow) -> Reseller {
+fn from_row(
+    (id, name, note, archived_at, created_at, sales_cents, collected_cents): ResellerRow,
+) -> Reseller {
     Reseller {
         id,
         name,
@@ -82,7 +104,8 @@ fn from_row((id, name, note, archived_at, created_at, sales_cents): ResellerRow)
         archived_at,
         created_at,
         sales_cents,
-        uncollected_cents: sales_cents,
+        collected_cents,
+        uncollected_cents: sales_cents - collected_cents,
     }
 }
 
@@ -94,17 +117,19 @@ fn validate(input: &ResellerInput) -> AppResult<(String, Option<String>)> {
             "Reseller name must be 1 to {NAME_MAX_CHARS} characters"
         )));
     }
-    let note = input
-        .note
-        .as_deref()
-        .map(str::trim)
-        .filter(|note| !note.is_empty());
+    Ok((name.to_owned(), clean_note(input.note.as_deref())?))
+}
+
+/// Trims an optional note and bounds it to 200 characters; empty becomes
+/// `None`. Shared by Reseller records and Reseller Collections.
+pub(crate) fn clean_note(note: Option<&str>) -> AppResult<Option<String>> {
+    let note = note.map(str::trim).filter(|note| !note.is_empty());
     if note.is_some_and(|note| note.chars().count() > NOTE_MAX_CHARS) {
         return Err(AppError::InvalidInput(format!(
-            "Reseller note must be at most {NOTE_MAX_CHARS} characters"
+            "note must be at most {NOTE_MAX_CHARS} characters"
         )));
     }
-    Ok((name.to_owned(), note.map(str::to_owned)))
+    Ok(note.map(str::to_owned))
 }
 
 /// Refuses a name another Reseller (archived included) already holds, compared
@@ -125,7 +150,7 @@ async fn ensure_name_free(conn: &mut SqliteConnection, name: &str, own_id: &str)
     Ok(())
 }
 
-async fn reseller_by_id(conn: &mut SqliteConnection, id: &str) -> AppResult<Reseller> {
+pub(crate) async fn reseller_by_id(conn: &mut SqliteConnection, id: &str) -> AppResult<Reseller> {
     sqlx::query_as::<_, ResellerRow>(&format!("{} WHERE res.id = ?", select_reseller()))
         .bind(id)
         .fetch_optional(&mut *conn)
