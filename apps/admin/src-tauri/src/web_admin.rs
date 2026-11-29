@@ -6845,6 +6845,159 @@ mod tests {
         assert!(invalid.status().is_client_error());
     }
 
+    /// A Reseller pays part of what their redeemed cards owe (ADR-0093): the
+    /// payment is capped by the server, listed in their history, and moves no
+    /// sales figure. The other kinds still refuse any extra field, even `null`.
+    #[tokio::test]
+    async fn reseller_collection_records_a_capped_partial_payment() {
+        let state = test_state().await;
+        let pool = state.pool.clone();
+        let account = accounts::create(
+            &pool,
+            "reseller-redeemer",
+            "password",
+            AccountCreator::Admin,
+            None,
+        )
+        .await
+        .expect("account should be created");
+        let address = spawn(state).await;
+        let client = reqwest::Client::new();
+        let token = setup_and_token(&client, &address, "reseller-pin").await;
+        let url = |path: &str| format!("http://{address}{path}");
+        let json = |response: reqwest::Response| async move {
+            assert_eq!(response.status(), StatusCode::OK);
+            response
+                .json::<serde_json::Value>()
+                .await
+                .expect("response JSON")
+        };
+        let collect = |body: serde_json::Value| {
+            let request = client
+                .post(url("/web-admin/cash-collections"))
+                .owner(&token)
+                .json(&body);
+            async move { request.send().await.expect("collect should complete") }
+        };
+        let get = |path: String| {
+            let request = client.get(url(&path)).owner(&token);
+            async move { json(request.send().await.expect("GET should complete")).await }
+        };
+        let voucher_sales = || async {
+            json(
+                client
+                    .post(url("/web-admin/reports/summary"))
+                    .owner(&token)
+                    .json(&serde_json::json!({ "period": "day" }))
+                    .send()
+                    .await
+                    .expect("summary should complete"),
+            )
+            .await["voucher_sales_cents"]
+                .clone()
+        };
+
+        let reseller = json(
+            client
+                .post(url("/web-admin/resellers"))
+                .owner(&token)
+                .json(&serde_json::json!({ "name": "Aling Nena" }))
+                .send()
+                .await
+                .expect("create reseller should complete"),
+        )
+        .await;
+        let reseller_id = reseller["id"].as_str().expect("reseller id").to_owned();
+        // Two ₱25 cards sold to the Reseller at ₱15 each.
+        let batch = json(
+            client
+                .post(url("/web-admin/voucher-batches"))
+                .owner(&token)
+                .json(&serde_json::json!({
+                    "prefix": "RES", "suffix_length": 8, "count": 2,
+                    "seconds_value": 600, "points_value_centi": 0,
+                    "cash_amount_cents": 2_500,
+                    "reseller_id": reseller_id, "reseller_price_cents": 1_500
+                }))
+                .send()
+                .await
+                .expect("batch should complete"),
+        )
+        .await;
+        let code: String =
+            sqlx::query_scalar("SELECT code FROM vouchers WHERE batch_id = ? LIMIT 1")
+                .bind(batch["id"].as_str().expect("batch id"))
+                .fetch_one(&pool)
+                .await
+                .expect("batch card should exist");
+        db::redeem_voucher(&pool, &account.id, "pc-01", &code)
+            .await
+            .expect("reseller card should redeem");
+
+        // One redeemed card: the Reseller owes its Reseller Price.
+        assert_eq!(voucher_sales().await, 1_500);
+        let on_hand = get("/web-admin/cash-on-hand".to_owned()).await;
+        assert_eq!(on_hand["resellers"]["uncollected_cents"], 1_500);
+        assert_eq!(on_hand["voucher_cash"]["uncollected_cents"], 0);
+
+        let paid = json(
+            collect(serde_json::json!({
+                "kind": "reseller", "reseller_id": reseller_id,
+                "amount_cents": 500, "note": "  first instalment  "
+            }))
+            .await,
+        )
+        .await;
+        assert_eq!(paid["kind"], "reseller");
+        assert_eq!(paid["amount_cents"], 500);
+        assert_eq!(paid["reseller_id"], reseller_id.as_str());
+        assert_eq!(paid["note"], "first instalment");
+
+        // More than the ₱10 still owed is refused and records nothing.
+        let over = collect(serde_json::json!({
+            "kind": "reseller", "reseller_id": reseller_id, "amount_cents": 1_001
+        }))
+        .await;
+        assert_eq!(over.status(), StatusCode::CONFLICT);
+
+        let history = get(format!("/web-admin/resellers/{reseller_id}/collections")).await;
+        let rows = history.as_array().expect("history rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["amount_cents"], 500);
+        assert_eq!(rows[0]["note"], "first instalment");
+        assert_eq!(rows[0]["collected_at"], paid["collected_at"]);
+
+        let listed = get("/web-admin/resellers".to_owned()).await;
+        assert_eq!(listed[0]["sales_cents"], 1_500);
+        assert_eq!(listed[0]["collected_cents"], 500);
+        assert_eq!(listed[0]["uncollected_cents"], 1_000);
+        assert_eq!(
+            get("/web-admin/cash-on-hand".to_owned()).await["resellers"]["uncollected_cents"],
+            1_000
+        );
+        // Custody only: Voucher Sales still count the card at its Reseller Price.
+        assert_eq!(voucher_sales().await, 1_500);
+
+        // Coin box and voucher cash carry the kind only: a field set to null is
+        // refused like any other value.
+        for body in [
+            serde_json::json!({ "kind": "coin_box", "amount_cents": null }),
+            serde_json::json!({ "kind": "coin_box", "reseller_id": null }),
+            serde_json::json!({ "kind": "voucher_cash", "note": null }),
+        ] {
+            assert_eq!(
+                collect(body.clone()).await.status(),
+                StatusCode::BAD_REQUEST,
+                "{body}"
+            );
+        }
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cash_collections")
+            .fetch_one(&pool)
+            .await
+            .expect("collections should count");
+        assert_eq!(rows, 1);
+    }
+
     /// Several simultaneous Collect calls (two browser tabs) record the cash
     /// once: one wins, the rest are refused at ₱0.
     #[tokio::test]

@@ -39,15 +39,27 @@ pub struct CashCollection {
 /// Body of a collect request. Coin box and voucher cash carry the kind only
 /// and the server computes the amount (ADR-0091); a Reseller Collection also
 /// carries the Reseller, the amount the owner typed and an optional note.
+///
+/// Each other field is `None` when absent and `Some(None)` when sent as
+/// `null`, so the kind-only rule can refuse a field by its presence.
 #[derive(Debug, Deserialize)]
 pub struct CollectCashInput {
     pub kind: CashCollectionKind,
-    #[serde(default)]
-    pub reseller_id: Option<String>,
-    #[serde(default)]
-    pub amount_cents: Option<i64>,
-    #[serde(default)]
-    pub note: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub reseller_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    pub amount_cents: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "present")]
+    pub note: Option<Option<String>>,
+}
+
+/// Marks a field that is in the body, `null` included.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer).map(Some)
 }
 
 /// One row of a Reseller's collection history.
@@ -141,19 +153,24 @@ pub async fn cash_on_hand(pool: &SqlitePool) -> AppResult<CashOnHand> {
 }
 
 /// Records a Cash Collection. Refuses a coin box or voucher cash request that
-/// carries an amount, a Reseller or a note, and a Reseller Collection missing
-/// its Reseller or amount.
+/// carries an amount, a Reseller or a note, even as `null`, and a Reseller
+/// Collection missing its Reseller or amount.
 pub async fn collect_cash(pool: &SqlitePool, input: CollectCashInput) -> AppResult<CashCollection> {
-    match (input.kind, input.reseller_id, input.amount_cents) {
-        (CashCollectionKind::Reseller, Some(reseller_id), Some(amount_cents)) => {
-            let note = resellers::clean_note(input.note.as_deref())?;
+    match (
+        input.kind,
+        input.reseller_id,
+        input.amount_cents,
+        input.note,
+    ) {
+        (CashCollectionKind::Reseller, Some(Some(reseller_id)), Some(Some(amount_cents)), note) => {
+            let note = resellers::clean_note(note.flatten().as_deref())?;
             collect_from_reseller(pool, &reseller_id, amount_cents, note).await
         }
-        (CashCollectionKind::Reseller, _, _) => Err(AppError::InvalidInput(
+        (CashCollectionKind::Reseller, ..) => Err(AppError::InvalidInput(
             "a Reseller Collection needs a Reseller and an amount".to_owned(),
         )),
-        (kind, None, None) if input.note.is_none() => collect_everything(pool, kind).await,
-        (kind, _, _) => Err(AppError::InvalidInput(format!(
+        (kind, None, None, None) => collect_everything(pool, kind).await,
+        (kind, ..) => Err(AppError::InvalidInput(format!(
             "a {} collection carries only its kind",
             kind.as_str()
         ))),

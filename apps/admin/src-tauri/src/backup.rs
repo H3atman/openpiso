@@ -1780,9 +1780,9 @@ mod tests {
             &pool,
             crate::db::cash_collections::CollectCashInput {
                 kind: openpiso_core::report::CashCollectionKind::Reseller,
-                reseller_id: Some(reseller.id.clone()),
-                amount_cents: Some(1000),
-                note: Some("1st payment".to_owned()),
+                reseller_id: Some(Some(reseller.id.clone())),
+                amount_cents: Some(Some(1000)),
+                note: Some(Some("1st payment".to_owned())),
             },
         )
         .await?;
