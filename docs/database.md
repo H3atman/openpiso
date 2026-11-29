@@ -456,6 +456,23 @@ Canonical audit event types added in migration 0016:
 - `voucher_batch_voided`: batch void action; records active card count.
   Actor = `admin`, cash_flag = false.
 
+## Resellers (migration 0062)
+
+`resellers` holds the owner's Reseller records (ADR-0093): `id`, `name`
+(trimmed by the server, 1–60 characters), optional `note` (1–200 characters,
+`NULL` when empty), `archived_at` (`NULL` while active) and server
+`created_at`. The unique index `idx_resellers_name` on `name COLLATE NOCASE`
+keeps names unique ASCII case-insensitively, archived rows included. The
+application has no delete path: a Reseller is archived, never deleted, and
+cannot be made active again. A Reseller is not an Account and has none.
+
+It belongs to the **Vouchers** Backup Set beside `voucher_batches`; there is
+no eighth Backup Set, because restore requires exactly the seven existing ones.
+
+Create, edit and archive each append one non-cash admin audit event,
+`reseller_created`, `reseller_updated` or `reseller_archived`, with
+`{ reseller_id, name, note }` metadata, in the same transaction as the write.
+
 ## Voucher Template (migration 0018)
 
 Migration `0018_voucher_template.sql` seeds the shop-wide Voucher Template in

@@ -608,6 +608,34 @@ cards in the batch to `voided` (redeemed cards are untouched), marks the batch,
 and writes one non-cash batch audit event. Returns the updated batch with
 `voided_at` set. All batch endpoints require the owner session cookie.
 
+### Resellers (ADR-0093)
+
+A **Reseller** is an owner-kept record (not an Account). All four routes require
+the Owner Session; mutations also require CSRF and `Origin`. Each mutation
+appends one non-cash admin Audit Log event: `reseller_created`,
+`reseller_updated` or `reseller_archived`, with `{ reseller_id, name, note }`
+metadata. There is no delete route: `DELETE /web-admin/resellers/{id}` answers
+405.
+
+A Reseller in a response is `{ id, name, note, archived_at, created_at,
+uncollected_cents }`. `note` and `archived_at` are `null` when absent.
+`uncollected_cents` is the Reseller Uncollected, computed by the Admin; it is 0
+until Voucher Batches can name a Reseller.
+
+- `GET /web-admin/resellers` lists every Reseller, archived included, by name.
+- `POST /web-admin/resellers` with `{ "name": string, "note"?: string | null }`
+  creates an active Reseller.
+- `PUT /web-admin/resellers/{id}` with the same body replaces its name and
+  note; archived Resellers can be edited.
+- `POST /web-admin/resellers/{id}/archive` archives an active Reseller. There
+  is no way back to active.
+
+The name is trimmed and must be 1–60 characters (400 otherwise) and unique
+ASCII case-insensitively across all Resellers, archived included (409
+otherwise). The note is trimmed, an empty note is stored as `null`, and it may
+be at most 200 characters (400 otherwise). Archiving an archived Reseller is
+409; an unknown id is 404.
+
 The web admin exposes `GET /web-admin/wheel` and `PUT /web-admin/wheel` for
 Spin the Wheel. Both require the `op_owner` cookie. `update_wheel_settings`
 replaces the whole prize table atomically, the optional
@@ -1927,6 +1955,10 @@ list, create, download, delete, schedule, or restore Backups.
 | `GET /web-admin/voucher-batches/{id}`              | –                              | get one batch with redemption progress and its cards                                                                                   |
 | `POST /web-admin/voucher-batches`                  | –                              | create a batch of 1–1000 vouchers (see payload below)                                                                                  |
 | `POST /web-admin/voucher-batches/{id}/void`        | –                              | void all active cards in the batch                                                                                                     |
+| `GET /web-admin/resellers`                         | –                              | list every Reseller, archived included, with `uncollected_cents` (see Resellers above)                                                 |
+| `POST /web-admin/resellers`                        | –                              | `{ name, note? }`; create a Reseller                                                                                                    |
+| `PUT /web-admin/resellers/{id}`                    | –                              | `{ name, note? }`; replace a Reseller's name and note                                                                                   |
+| `POST /web-admin/resellers/{id}/archive`           | –                              | archive a Reseller; no delete route exists                                                                                             |
 | `GET /web-admin/voucher-template`                  | –                              | owner-only `{ html, css, script, default_html, default_css, default_script }` Voucher Template read                                                            |
 | `PUT /web-admin/voucher-template`                  | –                              | owner-only full update: `{ "html": string, "css": string, "script": string }`; `html` and `css` non-blank, `script` may be empty, each limited to 100,000 bytes                           |
 | `GET /web-admin/wheel`                             | `get_wheel_settings`           |                                                                                                                                        |
