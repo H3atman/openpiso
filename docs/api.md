@@ -633,9 +633,13 @@ metadata. There is no delete route: `DELETE /web-admin/resellers/{id}` answers
 405.
 
 A Reseller in a response is `{ id, name, note, archived_at, created_at,
-uncollected_cents }`. `note` and `archived_at` are `null` when absent.
-`uncollected_cents` is the Reseller Uncollected, computed by the Admin; it is 0
-until Voucher Batches can name a Reseller.
+sales_cents, uncollected_cents }`. `note` and `archived_at` are `null` when
+absent. Both figures are computed by the Admin. `sales_cents` is the Cash
+Revenue from redeemed cards of that Reseller's batches (each at its batch's
+Reseller Price), from the same revenue rows as Voucher Sales; minting, voiding
+or an expired card adds nothing. `uncollected_cents` is the Reseller
+Uncollected: until Reseller Collections exist it equals `sales_cents`. It keeps
+growing after the Reseller is archived.
 
 - `GET /web-admin/resellers` lists every Reseller, archived included, by name.
 - `POST /web-admin/resellers` with `{ "name": string, "note"?: string | null }`
@@ -789,8 +793,13 @@ Cash Revenue from `reports/summary`.
 ```
 
 `GET /web-admin/cash-on-hand` returns, per kind (`coin_box`,
-`voucher_cash`), the **Uncollected** amount and the last Cash Collection, and is
-independent of any report range (ADR-0091):
+`voucher_cash`), the **Uncollected** amount and the last Cash Collection, plus
+`resellers.uncollected_cents`, the total Reseller Uncollected across all
+Resellers. It is independent of any report range (ADR-0091, ADR-0093).
+Voucher Cash is counter cash only: all-time Voucher Sales minus every
+Reseller's sales minus the Voucher Cash Collections, never below zero, with no
+timestamp cut-off. Resellers are not collected through
+`POST /web-admin/cash-collections`:
 
 ```json
 {
@@ -798,12 +807,14 @@ independent of any report range (ADR-0091):
     "uncollected_cents": 12500,
     "last_collection": { "amount_cents": 4000, "collected_at": "2026-11-20 08:30:00" }
   },
-  "voucher_cash": { "uncollected_cents": 0, "last_collection": null }
+  "voucher_cash": { "uncollected_cents": 0, "last_collection": null },
+  "resellers": { "uncollected_cents": 5500 }
 }
 ```
 
 `POST /web-admin/cash-collections` with `{ "kind": "coin_box" | "voucher_cash" }`
-records a **Cash Collection** of everything of that kind not yet collected. The
+records a **Cash Collection** of everything of that kind not yet collected
+(for Voucher Cash, the counter cash only; Reseller figures do not move). The
 body carries only the kind; the server computes the amount in one
 `BEGIN IMMEDIATE` transaction, so concurrent calls record the cash once. It
 returns `{ "kind", "amount_cents", "collected_at" }`. A call at ₱0 Uncollected
@@ -1970,7 +1981,7 @@ list, create, download, delete, schedule, or restore Backups.
 | `GET /web-admin/voucher-batches/{id}`              | –                              | get one batch with redemption progress and its cards                                                                                   |
 | `POST /web-admin/voucher-batches`                  | –                              | create a batch of 1–1000 vouchers (see payload below)                                                                                  |
 | `POST /web-admin/voucher-batches/{id}/void`        | –                              | void all active cards in the batch                                                                                                     |
-| `GET /web-admin/resellers`                         | –                              | list every Reseller, archived included, with `uncollected_cents` (see Resellers above)                                                 |
+| `GET /web-admin/resellers`                         | –                              | list every Reseller, archived included, with `sales_cents` and `uncollected_cents`                                                     |
 | `POST /web-admin/resellers`                        | –                              | `{ name, note? }`; create a Reseller                                                                                                    |
 | `PUT /web-admin/resellers/{id}`                    | –                              | `{ name, note? }`; replace a Reseller's name and note                                                                                   |
 | `POST /web-admin/resellers/{id}/archive`           | –                              | archive a Reseller; no delete route exists                                                                                             |
@@ -1985,7 +1996,7 @@ list, create, download, delete, schedule, or restore Backups.
 | `POST /web-admin/accounts/delete`                  | `admin_delete_accounts`        | atomic soft delete of `{ "account_ids": string[] }`; up to 1,000 explicit IDs, all must be active; forfeits balances, preserves history, ends sessions, revokes Account Sessions, and returns `{ "deleted_count": number }`                                                                 |
 | `POST /web-admin/accounts/adjust-time`             | `adjust_account_time`          | signed `delta` seconds; clamped ≥ 0, applied delta audited                                                                             |
 | `POST /web-admin/accounts/adjust-points`           | `adjust_account_points`        | signed `delta_centi` centipoints; clamped ≥ 0, applied delta audited                                                                   |
-| `GET /web-admin/cash-on-hand`                      | –                              | owner-authenticated Uncollected and last collection per kind (ADR-0091)                                                                 |
+| `GET /web-admin/cash-on-hand`                      | –                              | owner-authenticated Uncollected and last collection per kind, plus Resellers owe (ADR-0091, ADR-0093)                                  |
 | `POST /web-admin/cash-collections`                 | –                              | owner-only Collect; body `{ "kind" }` only, server-computed amount, `409` at ₱0                                                         |
 | `POST /web-admin/reports/summary`                  | `get_report_summary`           |                                                                                                                                        |
 | `POST /web-admin/reports/pc-sales`                 | –                              | ranged per-PC Coin/Voucher Sales plus `unassigned`; owner-authenticated                                                                |
