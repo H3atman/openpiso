@@ -15,6 +15,7 @@ const cashOnHand = {
     last_collection: { amount_cents: 4_000, collected_at: "2026-11-20 08:30:00" },
   },
   voucher_cash: { uncollected_cents: 0, last_collection: null },
+  resellers: { uncollected_cents: 0 },
 };
 
 describe("Cash on hand panel", () => {

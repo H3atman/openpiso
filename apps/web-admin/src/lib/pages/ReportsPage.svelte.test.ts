@@ -9,6 +9,7 @@ vi.mock("../api", () => ({
   getCashOnHand: vi.fn().mockResolvedValue({
     coin_box: { uncollected_cents: 0, last_collection: null },
     voucher_cash: { uncollected_cents: 0, last_collection: null },
+    resellers: { uncollected_cents: 0 },
   }),
   collectCash: vi.fn(),
 }));

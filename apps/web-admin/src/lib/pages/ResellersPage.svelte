@@ -28,8 +28,10 @@
   let archiveTarget = $state<Reseller | null>(null);
   let archiveBusy = $state(false);
 
+  // An archived Reseller that still owes stays listed without the toggle.
+  const hidden = (r: Reseller) => r.archived_at !== null && r.uncollected_cents <= 0;
   const archivedCount = $derived(resellers.filter((r) => r.archived_at !== null).length);
-  const shown = $derived(resellers.filter((r) => showArchived || r.archived_at === null));
+  const shown = $derived(resellers.filter((r) => showArchived || !hidden(r)));
 
   async function load() {
     loading = true;
@@ -166,6 +168,7 @@
           <thead>
             <tr class="border-b text-left text-muted-foreground max-md:hidden">
               <th class="px-4 py-3 font-medium">Name</th>
+              <th class="px-4 py-3 text-right font-medium">Sales</th>
               <th class="px-4 py-3 text-right font-medium">Owes</th>
               <th class="px-4 py-3 text-right font-medium">Actions</th>
             </tr>
@@ -181,6 +184,7 @@
                     </div>
                     {#if r.note}<div class="mt-1 text-xs text-muted-foreground">{r.note}</div>{/if}
                   </td>
+                  <td class="px-4 py-3 text-right font-mono">{formatMoney(r.sales_cents)}</td>
                   <td class="px-4 py-3 text-right font-mono">{formatMoney(r.uncollected_cents)}</td>
                   <td class="px-4 py-3">
                     <div class="flex items-center justify-end gap-2">{@render actions(r, "row")}</div>
@@ -198,7 +202,11 @@
                         </div>
                         {#if r.archived_at !== null}<Badge variant="secondary">Archived</Badge>{/if}
                       </div>
-                      <dl class="mt-4">
+                      <dl class="mt-4 space-y-2">
+                        <div class="flex items-start justify-between gap-4">
+                          <dt class="shrink-0 text-xs text-muted-foreground">Sales</dt>
+                          <dd class="min-w-0 flex-1 text-right font-mono">{formatMoney(r.sales_cents)}</dd>
+                        </div>
                         <div class="flex items-start justify-between gap-4">
                           <dt class="shrink-0 text-xs text-muted-foreground">Owes</dt>
                           <dd class="min-w-0 flex-1 text-right font-mono font-medium">{formatMoney(r.uncollected_cents)}</dd>

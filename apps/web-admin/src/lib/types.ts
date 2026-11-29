@@ -1268,7 +1268,10 @@ export interface CashOnHandKind {
 
 export interface CashOnHand {
   coin_box: CashOnHandKind;
+  /** Counter cash only: Voucher Sales made without a Reseller. */
   voucher_cash: CashOnHandKind;
+  /** What all Resellers owe together; collected per Reseller, not here. */
+  resellers: { uncollected_cents: number };
 }
 
 /** What Collect recorded; the amount is computed by the Admin, never sent. */
@@ -1286,6 +1289,8 @@ export interface Reseller {
   /** null while active. */
   archived_at: string | null;
   created_at: string;
+  /** Cash Revenue from this Reseller's redeemed cards, computed by the Admin. */
+  sales_cents: number;
   /** Reseller Uncollected, computed by the Admin. */
   uncollected_cents: number;
 }
