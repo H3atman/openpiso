@@ -5,8 +5,10 @@
 - Deciders: shop owner (product)
 - Relates to: [ADR-0015](0015-audit-log.md),
   [ADR-0031](0031-client-config-persistence-and-pc-identity.md),
-  [ADR-0065](0065-phone-designed-vs-phone-tolerable-owner-screens.md), and
-  [ADR-0074](0074-owner-session-hardening.md)
+  [ADR-0065](0065-phone-designed-vs-phone-tolerable-owner-screens.md),
+  [ADR-0074](0074-owner-session-hardening.md), and
+  [ADR-0093](0093-screen-monitoring.md) (the separate, view-only way to watch
+  every PC; this ADR remains the design for control)
 
 ## Context
 

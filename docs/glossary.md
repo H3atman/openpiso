@@ -227,6 +227,29 @@ The shop-wide configuration that enables Remote Control and defines its allowed
 PC IPv4 subnet and TightVNC port. It contains no Remote Control Credentials.
 See [ADR-0075](adr/0075-web-admin-remote-control.md).
 
+### Screen Monitoring **(decided)**
+
+The owner's view-only watching of PC screens from the Web Admin, shop-wide
+switchable and off by default. It runs only while the owner is watching, keeps
+no history, and gives no notice to the PC's user. It grants no input to the PC
+and carries no time, balance, or account authority. What it shows comes from
+the **Client** and is a deterrent and a convenience, not evidence.
+_Avoid_: Remote Monitoring, Remote View, Screenshot, VNC; **PC Monitoring**
+(reachability coverage) and **Remote Control Session** (view plus input) are
+different things.
+See [ADR-0093](adr/0093-screen-monitoring.md).
+
+### Screen Feed **(decided)**
+
+One PC's live picture within **Screen Monitoring**, shown for any PC whose
+Client is online regardless of session state. It covers the PC's primary
+display only, and is live only while its tile is visible to a watching owner.
+_Avoid_: Stream, Screenshot, Remote Control Session.
+
+### Screen Frame **(decided)**
+
+One captured image of a **Screen Feed**.
+
 ### Owner Sign-Out **(decided)**
 
 The owner ending a customer's **Active Session** from the Web Admin dashboard
