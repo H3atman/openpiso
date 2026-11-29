@@ -419,7 +419,7 @@ Uncollected(kind) is `report_cash_revenue` sales of that kind (Coin: `coin_accep
 collection also appends one non-cash `cash_collected` audit event (category
 `custody`).
 
-## Voucher batches (migrations 0016, 0019, 0020, 0021)
+## Voucher batches (migrations 0016, 0019, 0020, 0021, 0063)
 
 `voucher_batches` stores one row per batch generation action. Columns: id,
 immutable globally unique `name` (five case-sensitive Base62 characters), prefix
@@ -428,6 +428,14 @@ kind (sold/promo inferred from cash_amount_cents), uniform seconds_value and
 points_value_centi, cash_amount_cents, optional expires_at, created_at,
 voided_at, voided_audit_event_id, and audit_event_id (the single
 `voucher_batch_minted` event).
+
+Migration 0063 adds nullable `reseller_id` (references `resellers`) and
+`reseller_price_cents` (ADR-0093). A CHECK keeps them both set or both NULL,
+and when set requires kind `sold` and 0 < Reseller Price ≤ `cash_amount_cents`
+(the Face Value). The trigger `voucher_batches_reseller_fixed` refuses any
+update of either column: they are fixed at mint. Existing batches keep
+neither. `vouchers.sold_amount_cents` stays the Face Value; redemption of a
+card from a reseller batch reads the Reseller Price from its batch.
 
 Codes follow the format `PREFIX-XXXX-...` with suffix characters from the
 32-char unambiguous set (A-Z minus O/I, 2-9), dash-grouped every 4. Uniqueness
@@ -438,8 +446,9 @@ collision.
 cards (`cash_amount_cents > 0`), `sold_at` is NULL at mint — cash is recognised
 at redemption per ADR-0040. Redemption writes one `sold_voucher_redeemed`
 event carrying `cash_flag = true`, the cash amount, and the credited value.
-Single-mint sold redemption carries `cash_flag = false` because its cash was
-already recorded by `voucher_sold` at mint.
+Its amount is the batch's Reseller Price when it has one. Single-mint sold
+redemption carries `cash_flag = false` because its cash was already recorded
+by `voucher_sold` at mint.
 
 When a batch is voided, one SQLite transaction sets the batch's `voided_at`,
 changes every still-active card to the persisted `voided` voucher status, and

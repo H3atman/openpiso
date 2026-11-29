@@ -558,10 +558,19 @@ active Voucher, retaining its history and any already-recorded revenue.
   "count": 50, // 1-1000
   "seconds_value": 3600,
   "points_value_centi": 0,
-  "cash_amount_cents": 0, // > 0 → kind = sold, 0 → kind = promo
-  "expires_at": null // optional RFC 3339
+  "cash_amount_cents": 0, // the Face Value; > 0 → kind = sold, 0 → kind = promo
+  "expires_at": null, // optional RFC 3339
+  "reseller_id": null, // optional Reseller (ADR-0093)
+  "reseller_price_cents": null // optional Reseller Price; both or neither
 }
 ```
+
+`reseller_id` and `reseller_price_cents` are given together or not at all,
+only on a sold batch, with 0 < `reseller_price_cents` ≤ `cash_amount_cents`;
+otherwise HTTP 400. An unknown Reseller is HTTP 404 and an archived one HTTP
+409. Both are fixed at mint: no route changes them on an existing batch. The
+`voucher_batch_minted` event's metadata carries both (`null` without a
+Reseller).
 
 Response (`name` is an immutable, globally unique server-generated five-character case-sensitive Base62 identifier):
 
@@ -579,13 +588,19 @@ Response (`name` is an immutable, globally unique server-generated five-characte
   "expires_at": null,
   "created_at": "2026-07-20 10:00:00",
   "voided_at": null,
-  "voided_audit_event_id": null
+  "voided_audit_event_id": null,
+  "reseller_id": null,
+  "reseller_name": null,
+  "reseller_price_cents": null
 }
 ```
 
 Batch-sold vouchers (`cash_amount_cents > 0`) recognise cash at redemption:
 one `sold_voucher_redeemed` event carries `cash_flag = true`, the cash amount,
-and the credited value. Single-mint sold vouchers redeem with
+and the credited value. The cash amount is the batch's Reseller Price when it
+has one, otherwise the card's Face Value; its metadata carries `reseller_id`
+(`null` without a Reseller). Each card's `sold_amount_cents` stays the Face
+Value, so the CSV export and the printed card show it. Single-mint sold vouchers redeem with
 `cash_flag = false` because their `voucher_sold` event already recorded cash at
 mint.
 
