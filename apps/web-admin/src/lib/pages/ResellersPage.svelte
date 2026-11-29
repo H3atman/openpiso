@@ -140,6 +140,9 @@
       payBusy = false;
     }
     await load();
+    // A refused payment keeps the dialog open: show what is owed now.
+    const open = payTarget;
+    if (open) payTarget = resellers.find((r) => r.id === open.id) ?? null;
   }
 
   async function openHistory(reseller: Reseller) {
