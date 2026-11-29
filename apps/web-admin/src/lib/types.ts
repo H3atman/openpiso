@@ -1268,3 +1268,21 @@ export interface CashCollection {
   amount_cents: number;
   collected_at: string;
 }
+
+/** An owner-kept record of who buys Voucher Batches in bulk (ADR-0093). */
+export interface Reseller {
+  id: string;
+  name: string;
+  note: string | null;
+  /** null while active. */
+  archived_at: string | null;
+  created_at: string;
+  /** Reseller Uncollected, computed by the Admin. */
+  uncollected_cents: number;
+}
+
+/** Body of create and edit: the full name and an optional note. */
+export interface ResellerInput {
+  name: string;
+  note: string | null;
+}

@@ -31,7 +31,8 @@ export type NotificationAction =
   | "request"
   | "place"
   | "download"
-  | "collect";
+  | "collect"
+  | "archive";
 
 const actionCopy: Record<
   NotificationAction,
@@ -68,6 +69,7 @@ const actionCopy: Record<
   request: { present: "request", past: "requested" },
   place: { present: "place", past: "placed" },
   download: { present: "download", past: "downloaded" },
+  archive: { present: "archive", past: "archived" },
 };
 
 function caughtMessage(caught: unknown): string {

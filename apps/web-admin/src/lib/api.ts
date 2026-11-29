@@ -93,6 +93,8 @@ import type {
   WebAdminSessionResponse,
   WheelSettings,
   WheelSettingsInput,
+  Reseller,
+  ResellerInput,
 } from "./types";
 
 const BASE = "";
@@ -1419,5 +1421,29 @@ export function rejectTransferRequest(
   return request<PointsTransferRequest>("/web-admin/transfer-requests/reject", {
     method: "POST",
     body: JSON.stringify(input),
+  });
+}
+
+export function listResellers(): Promise<Reseller[]> {
+  return request<Reseller[]>("/web-admin/resellers");
+}
+
+export function createReseller(input: ResellerInput): Promise<Reseller> {
+  return request<Reseller>("/web-admin/resellers", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateReseller(id: string, input: ResellerInput): Promise<Reseller> {
+  return request<Reseller>(`/web-admin/resellers/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify(input),
+  });
+}
+
+export function archiveReseller(id: string): Promise<Reseller> {
+  return request<Reseller>(`/web-admin/resellers/${encodeURIComponent(id)}/archive`, {
+    method: "POST",
   });
 }
