@@ -125,6 +125,9 @@ const batchBase = {
   expires_at: "2027-06-30T15:59:00Z",
   voided_at: null,
   voided_audit_event_id: null,
+  reseller_id: null,
+  reseller_name: null,
+  reseller_price_cents: null,
 };
 const batchList: VoucherBatchSummary[] = empty
   ? []
@@ -286,6 +289,7 @@ const fixtures: Record<string, unknown> = {
   "GET /web-admin/economy": economy,
   "GET /web-admin/voucher-template": voucherTemplate,
   "GET /web-admin/voucher-batches": batchList,
+  "GET /web-admin/resellers": [],
 };
 
 // Requests the page issues on mount; the page is ready once all are answered.

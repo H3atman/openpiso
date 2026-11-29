@@ -264,11 +264,17 @@ export interface VoucherBatch {
   kind: "sold" | "promo";
   seconds_value: number;
   points_value_centi: number;
+  /** The Face Value of each card; 0 for a promo batch. */
   cash_amount_cents: number;
   expires_at: string | null;
   created_at: string;
   voided_at: string | null;
   voided_audit_event_id: string | null;
+  /** Reseller (ADR-0093): all three set or all null, fixed at mint. */
+  reseller_id: string | null;
+  reseller_name: string | null;
+  /** What each redeemed card adds to Voucher Sales instead of the Face Value. */
+  reseller_price_cents: number | null;
 }
 
 export interface VoucherBatchSummary extends VoucherBatch {
@@ -308,6 +314,9 @@ export interface CreateVoucherBatchInput {
   points_value_centi: number;
   cash_amount_cents: number;
   expires_at: string | null;
+  /** Both or neither; only on a sold batch. */
+  reseller_id: string | null;
+  reseller_price_cents: number | null;
 }
 
 export interface CreateVoucherInput {
