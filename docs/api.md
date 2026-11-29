@@ -823,13 +823,16 @@ Reseller Collection:
 `{ "kind", "amount_cents", "collected_at", "reseller_id", "note" }`
 (`reseller_id` and `note` are `null` except on a Reseller Collection). Every
 kind appends a non-cash `cash_collected` Audit Log event (Audit Category
-`custody`) and never changes any report figure: Voucher Sales, Cash Revenue and
-Voucher Cash Uncollected stay as they were.
+`custody`) and never changes Voucher Sales or Cash Revenue. Each lowers only its
+own Uncollected figure: a Voucher Cash Collection lowers Voucher Cash
+Uncollected, while a Reseller Collection lowers that Reseller's Reseller
+Uncollected and leaves Voucher Cash Uncollected unchanged.
 
 - With `{ "kind": "coin_box" | "voucher_cash" }` it collects everything of that
   kind not yet collected (for Voucher Cash, the counter cash only; Reseller
   figures do not move). For these kinds the body is the kind only: a body that
-  also carries `amount_cents`, `reseller_id` or `note` is refused with `400`.
+  also carries `amount_cents`, `reseller_id` or `note`, even as `null`, is
+  refused with `400`.
   The server computes the amount in one `BEGIN IMMEDIATE` transaction, so
   concurrent calls record the cash once. A call at ₱0 Uncollected is refused
   with `409`. The audit metadata is `{ kind }`.
