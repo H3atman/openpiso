@@ -15,7 +15,7 @@ use openpiso_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use crate::{
@@ -164,7 +164,7 @@ pub async fn collect_cash(pool: &SqlitePool, input: CollectCashInput) -> AppResu
     ) {
         (CashCollectionKind::Reseller, Some(Some(reseller_id)), Some(Some(amount_cents)), note) => {
             let note = resellers::clean_note(note.flatten().as_deref())?;
-            collect_from_reseller(pool, &reseller_id, amount_cents, note).await
+            collect_from_reseller(pool, reseller_id, amount_cents, note).await
         }
         (CashCollectionKind::Reseller, ..) => Err(AppError::InvalidInput(
             "a Reseller Collection needs a Reseller and an amount".to_owned(),
@@ -192,31 +192,18 @@ async fn collect_everything(
             "there is no uncollected cash to collect".to_owned(),
         ));
     }
-    let collected_at = insert_collection(&mut tx, kind, amount_cents, None, None).await?;
-    // Non-cash on purpose: the collection moves custody, not revenue.
-    audit::append(
-        &mut tx,
-        NewAuditEvent {
-            amount_cents: Some(amount_cents),
-            summary: format!("Collected {} cash", kind.as_str()),
-            metadata: json!({ "kind": kind.as_str() }),
-            ..NewAuditEvent::simple(
-                "cash_collected",
-                AuditOutcome::Success,
-                AuditActor::Admin,
-                "",
-            )
+    record_collection(
+        tx,
+        CashCollection {
+            kind,
+            amount_cents,
+            collected_at: String::new(),
+            reseller_id: None,
+            note: None,
         },
+        format!("Collected {} cash", kind.as_str()),
     )
-    .await?;
-    tx.commit().await?;
-    Ok(CashCollection {
-        kind,
-        amount_cents,
-        collected_at,
-        reseller_id: None,
-        note: None,
-    })
+    .await
 }
 
 /// Records a payment of `amount_cents` from a Reseller, archived or not. The
@@ -225,13 +212,12 @@ async fn collect_everything(
 /// can never record more than is owed together.
 async fn collect_from_reseller(
     pool: &SqlitePool,
-    reseller_id: &str,
+    reseller_id: String,
     amount_cents: i64,
     note: Option<String>,
 ) -> AppResult<CashCollection> {
-    let kind = CashCollectionKind::Reseller;
     let mut tx = super::begin_immediate(pool).await?;
-    let reseller = resellers::reseller_by_id(&mut tx, reseller_id).await?;
+    let reseller = resellers::reseller_by_id(&mut tx, &reseller_id).await?;
     if amount_cents <= 0 {
         return Err(AppError::Conflict(
             "a Reseller Collection must be more than ₱0".to_owned(),
@@ -243,21 +229,52 @@ async fn collect_from_reseller(
             reseller.name, reseller.uncollected_cents
         )));
     }
-    let collected_at = insert_collection(
-        &mut tx,
-        kind,
-        amount_cents,
-        Some(reseller_id),
-        note.as_deref(),
+    record_collection(
+        tx,
+        CashCollection {
+            kind: CashCollectionKind::Reseller,
+            amount_cents,
+            collected_at: String::new(),
+            reseller_id: Some(reseller_id),
+            note,
+        },
+        format!("Collected a payment from Reseller {}", reseller.name),
     )
+    .await
+}
+
+/// Appends the validated `collection` (its `collected_at` is set by the
+/// database) and its `cash_collected` audit event, then commits `tx`.
+async fn record_collection(
+    mut tx: Transaction<'static, Sqlite>,
+    mut collection: CashCollection,
+    summary: String,
+) -> AppResult<CashCollection> {
+    let kind = collection.kind.as_str();
+    collection.collected_at = sqlx::query_scalar(
+        "INSERT INTO cash_collections (id, kind, amount_cents, reseller_id, note)
+         VALUES (?, ?, ?, ?, ?) RETURNING collected_at",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(kind)
+    .bind(collection.amount_cents)
+    .bind(&collection.reseller_id)
+    .bind(&collection.note)
+    .fetch_one(&mut *tx)
     .await?;
+    let metadata = match &collection.reseller_id {
+        Some(reseller_id) => {
+            json!({ "kind": kind, "reseller_id": reseller_id, "note": collection.note })
+        }
+        None => json!({ "kind": kind }),
+    };
     // Non-cash on purpose: the collection moves custody, not revenue.
     audit::append(
         &mut tx,
         NewAuditEvent {
-            amount_cents: Some(amount_cents),
-            summary: format!("Collected a payment from Reseller {}", reseller.name),
-            metadata: json!({ "kind": kind.as_str(), "reseller_id": reseller_id, "note": note }),
+            amount_cents: Some(collection.amount_cents),
+            summary,
+            metadata,
             ..NewAuditEvent::simple(
                 "cash_collected",
                 AuditOutcome::Success,
@@ -268,34 +285,7 @@ async fn collect_from_reseller(
     )
     .await?;
     tx.commit().await?;
-    Ok(CashCollection {
-        kind,
-        amount_cents,
-        collected_at,
-        reseller_id: Some(reseller_id.to_owned()),
-        note,
-    })
-}
-
-/// Appends one collection row; returns its `collected_at`.
-async fn insert_collection(
-    conn: &mut SqliteConnection,
-    kind: CashCollectionKind,
-    amount_cents: i64,
-    reseller_id: Option<&str>,
-    note: Option<&str>,
-) -> AppResult<String> {
-    Ok(sqlx::query_scalar(
-        "INSERT INTO cash_collections (id, kind, amount_cents, reseller_id, note)
-         VALUES (?, ?, ?, ?, ?) RETURNING collected_at",
-    )
-    .bind(Uuid::new_v4().to_string())
-    .bind(kind.as_str())
-    .bind(amount_cents)
-    .bind(reseller_id)
-    .bind(note)
-    .fetch_one(conn)
-    .await?)
+    Ok(collection)
 }
 
 /// One Reseller's collections, newest first.
