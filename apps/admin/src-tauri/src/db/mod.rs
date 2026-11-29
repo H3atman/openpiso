@@ -1894,9 +1894,11 @@ mod tests {
             assert!(error.to_string().contains("append-only"), "{error}");
         }
 
-        sqlx::query("INSERT INTO resellers (id, name) VALUES ('r1', 'Aling Nena')")
-            .execute(&pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO resellers (id, name, name_key) VALUES ('r1', 'Aling Nena', 'aling nena')",
+        )
+        .execute(&pool)
+        .await?;
         sqlx::query(
             "INSERT INTO cash_collections (id, kind, amount_cents, reseller_id, note)
              VALUES ('res-1', 'reseller', 500, 'r1', '1st payment')",

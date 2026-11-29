@@ -480,8 +480,10 @@ Canonical audit event types added in migration 0016:
 `resellers` holds the owner's Reseller records (ADR-0093): `id`, `name`
 (trimmed by the server, 1–60 characters), optional `note` (1–200 characters,
 `NULL` when empty), `archived_at` (`NULL` while active) and server
-`created_at`. The unique index `idx_resellers_name` on `name COLLATE NOCASE`
-keeps names unique ASCII case-insensitively, archived rows included. The
+`created_at`, plus `name_key`, the name lowercased by the server. The unique
+index `idx_resellers_name` on `name_key` keeps names unique case-insensitively,
+non-ASCII letters included (`Peña` and `PEÑA` clash), archived rows included.
+SQLite's `NOCASE` folds ASCII only, so the key is computed in Rust. The
 application has no delete path: a Reseller is archived, never deleted, and
 cannot be made active again. A Reseller is not an Account and has none.
 

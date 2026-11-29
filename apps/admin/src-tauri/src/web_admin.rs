@@ -6908,6 +6908,18 @@ mod tests {
         )
         .await;
         let reseller_id = reseller["id"].as_str().expect("reseller id").to_owned();
+        // Names clash case-insensitively beyond ASCII, so one Reseller's debt
+        // cannot split across two records.
+        for (name, status) in [("Peña", StatusCode::OK), ("PEÑA", StatusCode::CONFLICT)] {
+            let response = client
+                .post(url("/web-admin/resellers"))
+                .owner(&token)
+                .json(&serde_json::json!({ "name": name }))
+                .send()
+                .await
+                .expect("create reseller should complete");
+            assert_eq!(response.status(), status, "{name}");
+        }
         // Two ₱25 cards sold to the Reseller at ₱15 each.
         let batch = json(
             client

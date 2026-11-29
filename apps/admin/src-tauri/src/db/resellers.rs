@@ -133,15 +133,14 @@ pub(crate) fn clean_note(note: Option<&str>) -> AppResult<Option<String>> {
 }
 
 /// Refuses a name another Reseller (archived included) already holds, compared
-/// the way the unique index compares: ASCII case-insensitively.
+/// the way the unique index compares: by `name_key`, the lowercased name.
 async fn ensure_name_free(conn: &mut SqliteConnection, name: &str, own_id: &str) -> AppResult<()> {
-    let taken: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM resellers WHERE name = ? COLLATE NOCASE AND id != ?)",
-    )
-    .bind(name)
-    .bind(own_id)
-    .fetch_one(&mut *conn)
-    .await?;
+    let taken: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM resellers WHERE name_key = ? AND id != ?)")
+            .bind(name.to_lowercase())
+            .bind(own_id)
+            .fetch_one(&mut *conn)
+            .await?;
     if taken {
         return Err(AppError::Conflict(format!(
             "a Reseller named {name} already exists"
@@ -196,9 +195,10 @@ pub async fn create_reseller(pool: &SqlitePool, input: &ResellerInput) -> AppRes
     let id = Uuid::new_v4().to_string();
     let mut tx = super::begin_immediate(pool).await?;
     ensure_name_free(&mut tx, &name, &id).await?;
-    sqlx::query("INSERT INTO resellers (id, name, note) VALUES (?, ?, ?)")
+    sqlx::query("INSERT INTO resellers (id, name, name_key, note) VALUES (?, ?, ?, ?)")
         .bind(&id)
         .bind(&name)
+        .bind(name.to_lowercase())
         .bind(&note)
         .execute(&mut *tx)
         .await?;
@@ -224,8 +224,9 @@ pub async fn update_reseller(
     let mut tx = super::begin_immediate(pool).await?;
     let before = reseller_by_id(&mut tx, id).await?;
     ensure_name_free(&mut tx, &name, id).await?;
-    sqlx::query("UPDATE resellers SET name = ?, note = ? WHERE id = ?")
+    sqlx::query("UPDATE resellers SET name = ?, name_key = ?, note = ? WHERE id = ?")
         .bind(&name)
+        .bind(name.to_lowercase())
         .bind(&note)
         .bind(id)
         .execute(&mut *tx)
