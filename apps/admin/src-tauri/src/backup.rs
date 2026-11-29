@@ -1520,7 +1520,9 @@ pub fn table_backup_set(table: &str) -> Option<BackupSet> {
         // The Escalation Cooldown is a short-lived rate limit, not evidence:
         // the Alert and the incident closure carry the history (ADR-0077).
         "pc_escalation_cooldowns" => BackupSet::Configuration,
-        "vouchers" | "voucher_batches" => BackupSet::Vouchers,
+        // Resellers travel with the batches they name (ADR-0093); restore
+        // requires exactly seven Backup Sets, so there is no Reseller set.
+        "vouchers" | "voucher_batches" | "resellers" => BackupSet::Vouchers,
         "pcs" | "coin_devices" | "sessions" => BackupSet::Terminals,
         "shop_override"
         | "shop_hours_runtime_state"
@@ -2469,6 +2471,8 @@ mod tests {
         );
         assert_eq!(table_backup_set("_openpiso_migrations"), None);
         assert_eq!(table_backup_set("future_table"), None);
+        // Resellers sit beside the batches they name; there is no eighth set.
+        assert_eq!(table_backup_set("resellers"), Some(BackupSet::Vouchers));
         // Monitoring Suppression is temporary configuration, not evidence.
         assert_eq!(
             table_backup_set("pc_monitoring_suppressions"),

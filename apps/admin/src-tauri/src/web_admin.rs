@@ -29,7 +29,7 @@ use axum::{
     },
     http::{header, request::Parts, HeaderMap, HeaderName, Method, Request, StatusCode, Uri},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -45,7 +45,10 @@ use crate::{
     autostart::AutostartPort,
     backup::{self, BackupCatalogEntry, BackupSet, PendingRestore, RestoreSource},
     coin_source::ConfiguredCoinSource,
-    db,
+    db::{
+        self,
+        resellers::{Reseller, ResellerInput},
+    },
     diagnostics::{self, DiagnosticEntry, DiagnosticFilterInput},
     errors::AppError,
     events::EventHub,
@@ -545,6 +548,13 @@ pub(crate) fn router(state: OwnerServerState) -> Router {
             "/web-admin/voucher-batches/{id}/void",
             post(void_voucher_batch_handler),
         )
+        // Resellers (ADR-0093): no delete route, by design.
+        .route(
+            "/web-admin/resellers",
+            get(list_resellers).post(create_reseller),
+        )
+        .route("/web-admin/resellers/{id}", put(update_reseller))
+        .route("/web-admin/resellers/{id}/archive", post(archive_reseller))
         .route(
             "/web-admin/voucher-template",
             get(get_voucher_template).put(update_voucher_template),
@@ -1925,6 +1935,44 @@ async fn void_voucher_batch_handler(
     Path(id): Path<String>,
 ) -> HttpResult<VoucherBatch> {
     db::void_voucher_batch(&state.pool, &id).await.map(Json)
+}
+
+async fn list_resellers(
+    State(state): State<OwnerServerState>,
+    _session: OwnerSession,
+) -> HttpResult<Vec<Reseller>> {
+    db::resellers::list_resellers(&state.pool).await.map(Json)
+}
+
+async fn create_reseller(
+    State(state): State<OwnerServerState>,
+    _session: OwnerSession,
+    Json(input): Json<ResellerInput>,
+) -> HttpResult<Reseller> {
+    db::resellers::create_reseller(&state.pool, &input)
+        .await
+        .map(Json)
+}
+
+async fn update_reseller(
+    State(state): State<OwnerServerState>,
+    _session: OwnerSession,
+    Path(id): Path<String>,
+    Json(input): Json<ResellerInput>,
+) -> HttpResult<Reseller> {
+    db::resellers::update_reseller(&state.pool, &id, &input)
+        .await
+        .map(Json)
+}
+
+async fn archive_reseller(
+    State(state): State<OwnerServerState>,
+    _session: OwnerSession,
+    Path(id): Path<String>,
+) -> HttpResult<Reseller> {
+    db::resellers::archive_reseller(&state.pool, &id)
+        .await
+        .map(Json)
 }
 
 async fn get_voucher_template(
