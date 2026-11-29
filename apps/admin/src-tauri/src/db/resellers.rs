@@ -24,7 +24,10 @@ pub struct Reseller {
     /// `None` while active.
     pub archived_at: Option<String>,
     pub created_at: String,
-    /// Reseller Uncollected. Always 0 until batches can name a Reseller.
+    /// Cash Revenue from redeemed cards of this Reseller's batches.
+    pub sales_cents: i64,
+    /// Reseller Uncollected: what this Reseller still owes. Until Reseller
+    /// Collections exist it equals `sales_cents`.
     pub uncollected_cents: i64,
 }
 
@@ -36,18 +39,50 @@ pub struct ResellerInput {
     pub note: Option<String>,
 }
 
-const SELECT_RESELLER: &str = "SELECT id, name, note, archived_at, created_at FROM resellers";
+/// Sales per Reseller (ADR-0093): the Cash Revenue rows of redeemed cards,
+/// attributed through each card's batch. The same rows make up Voucher Sales,
+/// so the two figures cannot drift. One row per Reseller with any sales.
+const RESELLER_SALES: &str = "SELECT b.reseller_id, SUM(r.amount_cents) AS sales_cents
+     FROM report_cash_revenue r
+     JOIN vouchers v ON v.redeemed_audit_event_id = r.audit_event_id
+     JOIN voucher_batches b ON b.id = v.batch_id
+     WHERE b.reseller_id IS NOT NULL
+     GROUP BY b.reseller_id";
 
-type ResellerRow = (String, String, Option<String>, Option<String>, String);
+/// Every Reseller's sales together; Voucher Cash Uncollected leaves them out.
+pub(crate) async fn all_reseller_sales_cents(conn: &mut SqliteConnection) -> AppResult<i64> {
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT COALESCE(SUM(sales_cents), 0) FROM ({RESELLER_SALES})"
+    ))
+    .fetch_one(conn)
+    .await?)
+}
 
-fn from_row((id, name, note, archived_at, created_at): ResellerRow) -> Reseller {
+/// What all Resellers owe together, for Cash on hand.
+pub(crate) async fn total_uncollected_cents(conn: &mut SqliteConnection) -> AppResult<i64> {
+    // No Reseller Collections exist yet, so Reseller Uncollected is the sales.
+    all_reseller_sales_cents(conn).await
+}
+
+fn select_reseller() -> String {
+    format!(
+        "SELECT res.id, res.name, res.note, res.archived_at, res.created_at,
+                COALESCE(s.sales_cents, 0)
+         FROM resellers res LEFT JOIN ({RESELLER_SALES}) s ON s.reseller_id = res.id"
+    )
+}
+
+type ResellerRow = (String, String, Option<String>, Option<String>, String, i64);
+
+fn from_row((id, name, note, archived_at, created_at, sales_cents): ResellerRow) -> Reseller {
     Reseller {
         id,
         name,
         note,
         archived_at,
         created_at,
-        uncollected_cents: 0,
+        sales_cents,
+        uncollected_cents: sales_cents,
     }
 }
 
@@ -91,7 +126,7 @@ async fn ensure_name_free(conn: &mut SqliteConnection, name: &str, own_id: &str)
 }
 
 async fn reseller_by_id(conn: &mut SqliteConnection, id: &str) -> AppResult<Reseller> {
-    sqlx::query_as::<_, ResellerRow>(&format!("{SELECT_RESELLER} WHERE id = ?"))
+    sqlx::query_as::<_, ResellerRow>(&format!("{} WHERE res.id = ?", select_reseller()))
         .bind(id)
         .fetch_optional(&mut *conn)
         .await?
@@ -123,7 +158,8 @@ async fn append_admin_event(
 /// Every Reseller, archived included, by name.
 pub async fn list_resellers(pool: &SqlitePool) -> AppResult<Vec<Reseller>> {
     let rows = sqlx::query_as::<_, ResellerRow>(&format!(
-        "{SELECT_RESELLER} ORDER BY name COLLATE NOCASE"
+        "{} ORDER BY res.name COLLATE NOCASE",
+        select_reseller()
     ))
     .fetch_all(pool)
     .await?;

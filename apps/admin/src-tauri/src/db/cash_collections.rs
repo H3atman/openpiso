@@ -3,8 +3,10 @@
 //! sales or revenue figure.
 //!
 //! Uncollected(kind) = all-time sales of the kind minus the sum of that kind's
-//! collections. There is deliberately no timestamp cut-off: audit timestamps
-//! are second-precision, so a coin can share a second with a collection.
+//! collections. Voucher Cash also leaves out every Reseller's sales: that cash
+//! is held by the Reseller, not at the counter (ADR-0093). There is
+//! deliberately no timestamp cut-off: audit timestamps are second-precision,
+//! so a coin can share a second with a collection.
 
 use openpiso_core::{
     audit::{AuditActor, AuditOutcome},
@@ -20,6 +22,8 @@ use crate::{
     errors::{AppError, AppResult},
     reports,
 };
+
+use super::resellers;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CashCollection {
@@ -45,13 +49,23 @@ pub struct LastCollection {
 pub struct CashOnHand {
     pub coin_box: CashOnHandKind,
     pub voucher_cash: CashOnHandKind,
+    pub resellers: ResellersOnHand,
+}
+
+/// What all Resellers owe together. Collected per Reseller, not here.
+#[derive(Debug, Clone, Serialize)]
+pub struct ResellersOnHand {
+    pub uncollected_cents: i64,
 }
 
 async fn uncollected_cents(
     conn: &mut SqliteConnection,
     kind: CashCollectionKind,
 ) -> AppResult<i64> {
-    let sales = reports::sales_total_cents(&mut *conn, kind.sales_kind()).await?;
+    let mut sales = reports::sales_total_cents(&mut *conn, kind.sales_kind()).await?;
+    if kind == CashCollectionKind::VoucherCash {
+        sales -= resellers::all_reseller_sales_cents(&mut *conn).await?;
+    }
     let collected: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(amount_cents), 0) FROM cash_collections WHERE kind = ?",
     )
@@ -84,14 +98,18 @@ async fn cash_on_hand_kind(
 
 /// The Cash on hand panel's read. Independent of any report range.
 pub async fn cash_on_hand(pool: &SqlitePool) -> AppResult<CashOnHand> {
-    // One read transaction: both kinds' sales and collections share a snapshot.
+    // One read transaction: every figure shares a snapshot.
     let mut tx = pool.begin().await?;
     let coin_box = cash_on_hand_kind(&mut tx, CashCollectionKind::CoinBox).await?;
     let voucher_cash = cash_on_hand_kind(&mut tx, CashCollectionKind::VoucherCash).await?;
+    let resellers = ResellersOnHand {
+        uncollected_cents: resellers::total_uncollected_cents(&mut tx).await?.max(0),
+    };
     tx.commit().await?;
     Ok(CashOnHand {
         coin_box,
         voucher_cash,
+        resellers,
     })
 }
 

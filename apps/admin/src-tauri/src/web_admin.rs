@@ -6749,6 +6749,7 @@ mod tests {
             serde_json::json!({
                 "coin_box": { "uncollected_cents": 400, "last_collection": null },
                 "voucher_cash": { "uncollected_cents": 2_500, "last_collection": null },
+                "resellers": { "uncollected_cents": 0 },
             })
         );
         let revenue_before = summary().await;
