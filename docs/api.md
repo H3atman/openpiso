@@ -625,7 +625,7 @@ and writes one non-cash batch audit event. Returns the updated batch with
 
 ### Resellers (ADR-0093)
 
-A **Reseller** is an owner-kept record (not an Account). All four routes require
+A **Reseller** is an owner-kept record (not an Account). All five routes require
 the Owner Session; mutations also require CSRF and `Origin`. Each mutation
 appends one non-cash admin Audit Log event: `reseller_created`,
 `reseller_updated` or `reseller_archived`, with `{ reseller_id, name, note }`
@@ -633,13 +633,15 @@ metadata. There is no delete route: `DELETE /web-admin/resellers/{id}` answers
 405.
 
 A Reseller in a response is `{ id, name, note, archived_at, created_at,
-sales_cents, uncollected_cents }`. `note` and `archived_at` are `null` when
+sales_cents, collected_cents, uncollected_cents }`. `note` and `archived_at` are `null` when
 absent. Both figures are computed by the Admin. `sales_cents` is the Cash
 Revenue from redeemed cards of that Reseller's batches (each at its batch's
 Reseller Price), from the same revenue rows as Voucher Sales; minting, voiding
-or an expired card adds nothing. `uncollected_cents` is the Reseller
-Uncollected: until Reseller Collections exist it equals `sales_cents`. It keeps
-growing after the Reseller is archived.
+or an expired card adds nothing. `collected_cents` is the sum of that
+Reseller's Reseller Collections. `uncollected_cents` is the Reseller
+Uncollected, `sales_cents − collected_cents`. It keeps growing after the
+Reseller is archived, and a payment can still be recorded for an archived
+Reseller.
 
 - `GET /web-admin/resellers` lists every Reseller, archived included, by name.
 - `POST /web-admin/resellers` with `{ "name": string, "note"?: string | null }`
@@ -648,6 +650,11 @@ growing after the Reseller is archived.
   note; archived Resellers can be edited.
 - `POST /web-admin/resellers/{id}/archive` archives an active Reseller. There
   is no way back to active.
+- `GET /web-admin/resellers/{id}/collections` lists that Reseller's Reseller
+  Collections, newest first, as `[{ id, amount_cents, collected_at, note }]`
+  (`404` for an unknown Reseller). No route edits, deletes or undoes a
+  collection. Payments are recorded through `POST /web-admin/cash-collections`
+  (below).
 
 The name is trimmed and must be 1–60 characters (400 otherwise) and unique
 ASCII case-insensitively across all Resellers, archived included (409
@@ -798,8 +805,8 @@ Cash Revenue from `reports/summary`.
 Resellers. It is independent of any report range (ADR-0091, ADR-0093).
 Voucher Cash is counter cash only: all-time Voucher Sales minus every
 Reseller's sales minus the Voucher Cash Collections, never below zero, with no
-timestamp cut-off. Resellers are not collected through
-`POST /web-admin/cash-collections`:
+timestamp cut-off. Resellers are paid one Reseller at a time, through a
+Reseller Collection:
 
 ```json
 {
@@ -812,14 +819,29 @@ timestamp cut-off. Resellers are not collected through
 }
 ```
 
-`POST /web-admin/cash-collections` with `{ "kind": "coin_box" | "voucher_cash" }`
-records a **Cash Collection** of everything of that kind not yet collected
-(for Voucher Cash, the counter cash only; Reseller figures do not move). The
-body carries only the kind; the server computes the amount in one
-`BEGIN IMMEDIATE` transaction, so concurrent calls record the cash once. It
-returns `{ "kind", "amount_cents", "collected_at" }`. A call at ₱0 Uncollected
-is refused with `409`. It appends a non-cash `cash_collected` Audit Log event
-(Audit Category `custody`) and never changes any report figure.
+`POST /web-admin/cash-collections` records a **Cash Collection** and returns
+`{ "kind", "amount_cents", "collected_at", "reseller_id", "note" }`
+(`reseller_id` and `note` are `null` except on a Reseller Collection). Every
+kind appends a non-cash `cash_collected` Audit Log event (Audit Category
+`custody`) and never changes any report figure: Voucher Sales, Cash Revenue and
+Voucher Cash Uncollected stay as they were.
+
+- With `{ "kind": "coin_box" | "voucher_cash" }` it collects everything of that
+  kind not yet collected (for Voucher Cash, the counter cash only; Reseller
+  figures do not move). For these kinds the body is the kind only: a body that
+  also carries `amount_cents`, `reseller_id` or `note` is refused with `400`.
+  The server computes the amount in one `BEGIN IMMEDIATE` transaction, so
+  concurrent calls record the cash once. A call at ₱0 Uncollected is refused
+  with `409`. The audit metadata is `{ kind }`.
+- With `{ "kind": "reseller", "reseller_id": string, "amount_cents": integer,
+  "note"?: string | null }` it records a **Reseller Collection** (ADR-0093): a
+  payment of the owner-typed amount from that Reseller, archived or not. The
+  note is trimmed, stored as `null` when empty, and at most 200 characters.
+  One `BEGIN IMMEDIATE` transaction computes the Reseller Uncollected and
+  refuses an amount of zero or less, or above it, with `409`, so payments sent
+  at once never record more than is owed together. A missing `reseller_id` or
+  `amount_cents`, or a longer note, is `400`; an unknown Reseller is `404`. The
+  audit metadata is `{ kind, reseller_id, note }`.
 
 `POST /web-admin/reports/summary` returns cash
 revenue split into Coin Sales and Voucher Sales, free time dispensed, points minted by wheel, points liability,
@@ -1981,7 +2003,8 @@ list, create, download, delete, schedule, or restore Backups.
 | `GET /web-admin/voucher-batches/{id}`              | –                              | get one batch with redemption progress and its cards                                                                                   |
 | `POST /web-admin/voucher-batches`                  | –                              | create a batch of 1–1000 vouchers (see payload below)                                                                                  |
 | `POST /web-admin/voucher-batches/{id}/void`        | –                              | void all active cards in the batch                                                                                                     |
-| `GET /web-admin/resellers`                         | –                              | list every Reseller, archived included, with `sales_cents` and `uncollected_cents`                                                     |
+| `GET /web-admin/resellers`                         | –                              | list every Reseller, archived included, with `sales_cents`, `collected_cents` and `uncollected_cents`                                  |
+| `GET /web-admin/resellers/{id}/collections`        | –                              | one Reseller's Reseller Collections, newest first; `404` for an unknown Reseller                                                       |
 | `POST /web-admin/resellers`                        | –                              | `{ name, note? }`; create a Reseller                                                                                                    |
 | `PUT /web-admin/resellers/{id}`                    | –                              | `{ name, note? }`; replace a Reseller's name and note                                                                                   |
 | `POST /web-admin/resellers/{id}/archive`           | –                              | archive a Reseller; no delete route exists                                                                                             |
@@ -1997,7 +2020,7 @@ list, create, download, delete, schedule, or restore Backups.
 | `POST /web-admin/accounts/adjust-time`             | `adjust_account_time`          | signed `delta` seconds; clamped ≥ 0, applied delta audited                                                                             |
 | `POST /web-admin/accounts/adjust-points`           | `adjust_account_points`        | signed `delta_centi` centipoints; clamped ≥ 0, applied delta audited                                                                   |
 | `GET /web-admin/cash-on-hand`                      | –                              | owner-authenticated Uncollected and last collection per kind, plus Resellers owe (ADR-0091, ADR-0093)                                  |
-| `POST /web-admin/cash-collections`                 | –                              | owner-only Collect; body `{ "kind" }` only, server-computed amount, `409` at ₱0                                                         |
+| `POST /web-admin/cash-collections`                 | –                              | owner-only Collect; coin box and voucher cash: body `{ "kind" }` only, server-computed amount, `409` at ₱0; `reseller`: typed amount capped at Reseller Uncollected (ADR-0093) |
 | `POST /web-admin/reports/summary`                  | `get_report_summary`           |                                                                                                                                        |
 | `POST /web-admin/reports/pc-sales`                 | –                              | ranged per-PC Coin/Voucher Sales plus `unassigned`; owner-authenticated                                                                |
 | `POST /web-admin/reports/attendance`               | –                              | flow range plus independent Earning Month and Account pages; owner-authenticated; current liability is range-independent                 |

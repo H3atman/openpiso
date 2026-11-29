@@ -403,19 +403,29 @@ the same SQLite transaction. The audit event's `summary` includes the optional
 reason so the audit viewer's free-text search can find it. A negative delta is
 a compensating event, not an audit-history edit (ADR-0015).
 
-## Cash Collections (migration 0060)
+## Cash Collections (migrations 0060, 0064)
 
-`cash_collections` records custody of cash, never revenue (ADR-0091):
-`id`, `kind` (`coin_box` | `voucher_cash`), `amount_cents` (positive integer)
-and server `collected_at` (`CURRENT_TIMESTAMP`, second precision). It is
-append-only: triggers `cash_collections_no_update` and
-`cash_collections_no_delete` abort `UPDATE` and `DELETE`. Index
-`idx_cash_collections_kind` on `(kind, collected_at)`. It belongs to the
-**Ledger** Backup Set.
+`cash_collections` records custody of cash, never revenue (ADR-0091,
+ADR-0093): `id`, `kind` (`coin_box` | `voucher_cash` | `reseller`),
+`amount_cents` (positive integer), server `collected_at` (`CURRENT_TIMESTAMP`,
+second precision), nullable `reseller_id` (references `resellers`) and
+nullable `note` (1–200 characters, `NULL` when empty). A CHECK ties
+`reseller_id` to the kind: a row names a Reseller if and only if its kind is
+`reseller`. It is append-only: triggers `cash_collections_no_update` and
+`cash_collections_no_delete` abort `UPDATE` and `DELETE`. Indexes
+`idx_cash_collections_kind` on `(kind, collected_at)` and
+`idx_cash_collections_reseller` on `(reseller_id, collected_at)` for Reseller
+rows. It belongs to the **Ledger** Backup Set.
+
+Migration 0064 rebuilt the table (create, copy, drop, rename, then recreate
+the index and both triggers) to add the `reseller` kind, `reseller_id` and
+`note`; existing rows were copied unchanged.
 
 Uncollected(kind) is `report_cash_revenue` sales of that kind (Coin: `coin_accepted`,
 `rejection_credit`; Voucher: `voucher_sold`, `sold_voucher_redeemed`) minus
-`SUM(amount_cents)` of that kind's rows. There is no timestamp boundary. Each
+`SUM(amount_cents)` of that kind's rows; Voucher Cash also leaves out every
+Reseller's sales. Reseller Uncollected is one Reseller's sales minus the sum of
+that Reseller's `reseller` rows. There is no timestamp boundary. Each
 collection also appends one non-cash `cash_collected` audit event (category
 `custody`).
 
