@@ -1,17 +1,20 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { toast } from "svelte-sonner";
   import { Badge } from "$lib/components/ui/badge";
   import { Button } from "$lib/components/ui/button";
   import * as api from "../api";
   import ConfirmDialog from "../components/ConfirmDialog.svelte";
   import ResponsiveRows from "../components/ResponsiveRows.svelte";
-  import { formatMoney } from "../format";
+  import { formatCentsAsPesosInput, formatDate, formatMoney, parsePesosToCents } from "../format";
   import { reportActionFailure, reportActionSuccess } from "../notifications";
-  import type { Reseller } from "../types";
+  import type { Reseller, ResellerCollection } from "../types";
 
   // Resellers (ADR-0093): owner-kept records, archived but never deleted.
   const instanceId = $props.id();
   const formTitleId = `reseller-form-title-${instanceId}`;
+  const payTitleId = `reseller-pay-title-${instanceId}`;
+  const historyTitleId = `reseller-history-title-${instanceId}`;
 
   let resellers = $state<Reseller[]>([]);
   let loading = $state(true);
@@ -27,6 +30,23 @@
 
   let archiveTarget = $state<Reseller | null>(null);
   let archiveBusy = $state(false);
+
+  // Record payment (a Reseller Collection): the amount starts at everything
+  // owed and may be lowered; a confirm step precedes the permanent record.
+  let payTarget = $state<Reseller | null>(null);
+  let payAmount = $state("");
+  let payNote = $state("");
+  let payConfirming = $state(false);
+  let payBusy = $state(false);
+  const payCents = $derived(parsePesosToCents(payAmount));
+  const payValid = $derived(
+    payTarget !== null && payCents !== null && payCents > 0 && payCents <= payTarget.uncollected_cents,
+  );
+
+  // One Reseller's past collections, newest first.
+  let historyTarget = $state<Reseller | null>(null);
+  let history = $state<ResellerCollection[] | null>(null);
+  let historyError = $state("");
 
   // An archived Reseller that still owes stays listed without the toggle.
   const hidden = (r: Reseller) => r.archived_at !== null && r.uncollected_cents <= 0;
@@ -84,6 +104,55 @@
     }
   }
 
+  function openPayment(reseller: Reseller) {
+    payTarget = reseller;
+    payAmount = formatCentsAsPesosInput(reseller.uncollected_cents);
+    payNote = "";
+    payConfirming = false;
+  }
+
+  function closePayment() {
+    if (payBusy) return;
+    payTarget = null;
+  }
+
+  function continuePayment(event: SubmitEvent) {
+    event.preventDefault();
+    if (payValid) payConfirming = true;
+  }
+
+  async function recordPayment() {
+    if (!payTarget || payCents === null) return;
+    payBusy = true;
+    const name = payTarget.name;
+    try {
+      const recorded = await api.recordResellerPayment(
+        payTarget.id,
+        payCents,
+        payNote.trim() === "" ? null : payNote,
+      );
+      toast.success(`Recorded ${formatMoney(recorded.amount_cents)} from ${name}`);
+      payTarget = null;
+    } catch (caught) {
+      reportActionFailure("collect", name, caught);
+      payConfirming = false;
+    } finally {
+      payBusy = false;
+    }
+    await load();
+  }
+
+  async function openHistory(reseller: Reseller) {
+    historyTarget = reseller;
+    history = null;
+    historyError = "";
+    try {
+      history = await api.listResellerCollections(reseller.id);
+    } catch (caught) {
+      historyError = caught instanceof Error ? caught.message : String(caught);
+    }
+  }
+
   async function confirmArchive() {
     if (!archiveTarget) return;
     archiveBusy = true;
@@ -102,17 +171,36 @@
 
 <svelte:window
   onkeydown={(event) => {
-    if (event.key === "Escape" && formOpen) {
-      closeForm();
-      event.preventDefault();
-    }
+    if (event.key !== "Escape") return;
+    if (formOpen) closeForm();
+    else if (payTarget) closePayment();
+    else if (historyTarget) historyTarget = null;
+    else return;
+    event.preventDefault();
   }}
 />
 
 {#snippet actions(reseller: Reseller, size: "row" | "card")}
-  {@const sizing = size === "card" ? "min-h-11 flex-1" : ""}
+  {@const sizing = size === "card" ? "min-h-11" : ""}
   <button
-    class="rounded-md border bg-card px-2.5 py-1 text-xs hover:bg-accent {sizing}"
+    class="whitespace-nowrap rounded-md border bg-card px-2.5 py-1 text-xs hover:bg-accent disabled:opacity-50 {sizing}"
+    type="button"
+    aria-label="Record payment from {reseller.name}"
+    disabled={reseller.uncollected_cents <= 0}
+    onclick={() => openPayment(reseller)}
+  >
+    Record payment
+  </button>
+  <button
+    class="whitespace-nowrap rounded-md border bg-card px-2.5 py-1 text-xs hover:bg-accent {sizing}"
+    type="button"
+    aria-label="Collections from {reseller.name}"
+    onclick={() => openHistory(reseller)}
+  >
+    Payments
+  </button>
+  <button
+    class="whitespace-nowrap rounded-md border bg-card px-2.5 py-1 text-xs hover:bg-accent {sizing}"
     type="button"
     onclick={() => openEdit(reseller)}
   >
@@ -120,7 +208,7 @@
   </button>
   {#if reseller.archived_at === null}
     <button
-      class="rounded-md border bg-card px-2.5 py-1 text-xs hover:bg-accent {sizing}"
+      class="whitespace-nowrap rounded-md border bg-card px-2.5 py-1 text-xs hover:bg-accent {sizing}"
       type="button"
       onclick={() => { archiveTarget = reseller; }}
     >
@@ -169,6 +257,7 @@
             <tr class="border-b text-left text-muted-foreground max-md:hidden">
               <th class="px-4 py-3 font-medium">Name</th>
               <th class="px-4 py-3 text-right font-medium">Sales</th>
+              <th class="px-4 py-3 text-right font-medium">Collected</th>
               <th class="px-4 py-3 text-right font-medium">Owes</th>
               <th class="px-4 py-3 text-right font-medium">Actions</th>
             </tr>
@@ -178,13 +267,14 @@
               {#snippet row(r)}
                 <tr class="hover:bg-muted/50">
                   <td class="px-4 py-3">
-                    <div class="flex items-center gap-2 font-medium">
+                    <div class="flex items-center gap-2 break-all font-medium">
                       {r.name}
                       {#if r.archived_at !== null}<Badge variant="secondary">Archived</Badge>{/if}
                     </div>
-                    {#if r.note}<div class="mt-1 text-xs text-muted-foreground">{r.note}</div>{/if}
+                    {#if r.note}<div class="mt-1 break-words text-xs text-muted-foreground">{r.note}</div>{/if}
                   </td>
                   <td class="px-4 py-3 text-right font-mono">{formatMoney(r.sales_cents)}</td>
+                  <td class="px-4 py-3 text-right font-mono">{formatMoney(r.collected_cents)}</td>
                   <td class="px-4 py-3 text-right font-mono">{formatMoney(r.uncollected_cents)}</td>
                   <td class="px-4 py-3">
                     <div class="flex items-center justify-end gap-2">{@render actions(r, "row")}</div>
@@ -208,11 +298,15 @@
                           <dd class="min-w-0 flex-1 text-right font-mono">{formatMoney(r.sales_cents)}</dd>
                         </div>
                         <div class="flex items-start justify-between gap-4">
+                          <dt class="shrink-0 text-xs text-muted-foreground">Collected</dt>
+                          <dd class="min-w-0 flex-1 text-right font-mono">{formatMoney(r.collected_cents)}</dd>
+                        </div>
+                        <div class="flex items-start justify-between gap-4">
                           <dt class="shrink-0 text-xs text-muted-foreground">Owes</dt>
                           <dd class="min-w-0 flex-1 text-right font-mono font-medium">{formatMoney(r.uncollected_cents)}</dd>
                         </div>
                       </dl>
-                      <div class="mt-4 flex w-full items-center gap-2">{@render actions(r, "card")}</div>
+                      <div class="mt-4 grid w-full grid-cols-2 gap-2">{@render actions(r, "card")}</div>
                     </article>
                   </td>
                 </tr>
@@ -265,6 +359,116 @@
           </Button>
         </div>
       </form>
+    </div>
+  </div>
+{/if}
+
+{#if payTarget}
+  {@const owed = payTarget.uncollected_cents}
+  <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+    <div
+      class="w-full max-w-sm rounded-lg border bg-card p-6 shadow-lg"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={payTitleId}
+      tabindex="-1"
+    >
+      {#if !payConfirming}
+        <form onsubmit={continuePayment}>
+          <h3 class="text-sm font-semibold" id={payTitleId}>Record payment</h3>
+          <p class="mt-1 text-sm text-muted-foreground">{payTarget.name} · Owes {formatMoney(owed)}</p>
+          <div class="mt-4 space-y-3">
+            <label class="block text-sm">
+              <span class="text-muted-foreground">Amount (₱)</span>
+              <input
+                class="mt-1 w-full rounded-md border bg-background px-3 py-2 text-sm"
+                inputmode="decimal"
+                required
+                bind:value={payAmount}
+              />
+            </label>
+            {#if payAmount.trim() !== "" && !payValid}
+              <p class="text-xs text-destructive">Enter an amount above ₱0.00 and at most {formatMoney(owed)}.</p>
+            {/if}
+            <label class="block text-sm">
+              <span class="text-muted-foreground">Note (optional)</span>
+              <textarea
+                class="mt-1 w-full rounded-md border bg-background px-3 py-2 text-sm"
+                maxlength="200"
+                rows="2"
+                placeholder="e.g. 1st payment, paid via GCash"
+                bind:value={payNote}
+              ></textarea>
+            </label>
+          </div>
+          <div class="mt-4 flex justify-end gap-2">
+            <Button type="button" variant="outline" onclick={closePayment}>Cancel</Button>
+            <Button id="record-payment-continue" type="submit" disabled={!payValid}>Continue</Button>
+          </div>
+        </form>
+      {:else if payCents !== null}
+        <h3 class="text-sm font-semibold" id={payTitleId}>
+          Record {formatMoney(payCents)} from {payTarget.name}?
+        </h3>
+        <div class="mt-2 space-y-2 text-sm text-muted-foreground">
+          <p>{formatMoney(owed - payCents)} will remain owed.</p>
+          {#if payNote.trim() !== ""}<p>Note: {payNote.trim()}</p>{/if}
+          <p>
+            A recorded payment cannot be undone or edited. If you record too little, record another
+            payment. It does not change any sales figure.
+          </p>
+        </div>
+        <div class="mt-4 flex justify-end gap-2">
+          <Button type="button" variant="outline" disabled={payBusy} onclick={() => (payConfirming = false)}>Back</Button>
+          <Button id="record-payment-confirm" type="button" disabled={payBusy} onclick={recordPayment}>
+            {payBusy ? "Recording…" : "Record payment"}
+          </Button>
+        </div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+{#if historyTarget}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onclick={() => (historyTarget = null)}>
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="max-h-[calc(100dvh-2rem)] w-full max-w-md overflow-y-auto rounded-lg border bg-card p-6 shadow-lg"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={historyTitleId}
+      tabindex="-1"
+      onclick={(event) => event.stopPropagation()}
+    >
+      <h3 class="text-sm font-semibold" id={historyTitleId}>Payments from {historyTarget.name}</h3>
+      <p class="mt-1 text-sm text-muted-foreground">
+        Collected {formatMoney(historyTarget.collected_cents)} · Owes {formatMoney(historyTarget.uncollected_cents)}
+      </p>
+      {#if historyError}
+        <p class="mt-4 text-sm text-destructive">{historyError}</p>
+      {:else if history === null}
+        <p class="mt-4 text-sm text-muted-foreground">Loading…</p>
+      {:else if history.length === 0}
+        <p class="mt-4 text-sm text-muted-foreground">No payments recorded yet.</p>
+      {:else}
+        <ul class="mt-4 divide-y rounded-md border">
+          {#each history as payment (payment.id)}
+            <li class="px-3 py-2 text-sm">
+              <div class="flex items-baseline justify-between gap-4">
+                <span class="text-muted-foreground">{formatDate(payment.collected_at)}</span>
+                <span class="font-mono">{formatMoney(payment.amount_cents)}</span>
+              </div>
+              {#if payment.note}<p class="mt-1 break-words text-xs text-muted-foreground">{payment.note}</p>{/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+      <div class="mt-4 flex justify-end">
+        <Button type="button" variant="outline" onclick={() => (historyTarget = null)}>Close</Button>
+      </div>
     </div>
   </div>
 {/if}

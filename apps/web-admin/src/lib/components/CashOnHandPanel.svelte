@@ -15,14 +15,16 @@
    * the Admin fixes the amount on confirm. Resellers are collected per
    * Reseller on the Resellers page, so their line has no Collect.
    */
-  const CARDS: { kind: CashCollectionKind; label: string; hint?: string }[] = [
+  // Resellers are paid per Reseller, not collected here.
+  type Kind = Exclude<CashCollectionKind, "reseller">;
+  const CARDS: { kind: Kind; label: string; hint?: string }[] = [
     { kind: "coin_box", label: "Coin Box" },
     { kind: "voucher_cash", label: "Voucher Cash", hint: "Counter cash: Voucher Sales made without a Reseller." },
   ];
 
   let cashOnHand = $state<CashOnHand | null>(null);
   let loadError = $state("");
-  let confirming = $state<CashCollectionKind | null>(null);
+  let confirming = $state<Kind | null>(null);
   let busy = $state(false);
 
   async function load(): Promise<void> {
@@ -34,7 +36,7 @@
     }
   }
 
-  async function collect(kind: CashCollectionKind, label: string): Promise<void> {
+  async function collect(kind: Kind, label: string): Promise<void> {
     busy = true;
     try {
       const recorded = await api.collectCash(kind);

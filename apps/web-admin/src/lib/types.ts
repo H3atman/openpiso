@@ -1259,7 +1259,7 @@ export interface AppUpdateState {
 // generator in @openpiso/ui; re-exported here so app code has one types entry.
 export type { ThemeMode, ThemeRecord } from "@openpiso/ui";
 
-export type CashCollectionKind = "coin_box" | "voucher_cash";
+export type CashCollectionKind = "coin_box" | "voucher_cash" | "reseller";
 
 export interface CashOnHandKind {
   uncollected_cents: number;
@@ -1274,11 +1274,26 @@ export interface CashOnHand {
   resellers: { uncollected_cents: number };
 }
 
-/** What Collect recorded; the amount is computed by the Admin, never sent. */
+/**
+ * What a collection recorded. For the coin box and voucher cash the Admin
+ * computes the amount; a Reseller Collection records the typed amount, capped
+ * by the Admin at what that Reseller owes.
+ */
 export interface CashCollection {
   kind: CashCollectionKind;
   amount_cents: number;
   collected_at: string;
+  /** Set only on a Reseller Collection. */
+  reseller_id: string | null;
+  note: string | null;
+}
+
+/** One payment in a Reseller's collection history. */
+export interface ResellerCollection {
+  id: string;
+  amount_cents: number;
+  collected_at: string;
+  note: string | null;
 }
 
 /** An owner-kept record of who buys Voucher Batches in bulk (ADR-0093). */
@@ -1291,7 +1306,9 @@ export interface Reseller {
   created_at: string;
   /** Cash Revenue from this Reseller's redeemed cards, computed by the Admin. */
   sales_cents: number;
-  /** Reseller Uncollected, computed by the Admin. */
+  /** The sum of this Reseller's Reseller Collections. */
+  collected_cents: number;
+  /** Reseller Uncollected (sales − collected), computed by the Admin. */
   uncollected_cents: number;
 }
 

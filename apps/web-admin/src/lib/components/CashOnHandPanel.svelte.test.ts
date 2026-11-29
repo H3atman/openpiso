@@ -51,6 +51,8 @@ describe("Cash on hand panel", () => {
       kind: "coin_box",
       amount_cents: 13_000,
       collected_at: "2026-11-26 10:00:00",
+      reseller_id: null,
+      note: null,
     });
     const view = render(CashOnHandPanel);
     const coinBox = within(await view.findByRole("region", { name: "Coin Box" }));
