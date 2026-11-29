@@ -146,10 +146,14 @@
     historyTarget = reseller;
     history = null;
     historyError = "";
+    // Drop a reply that lands after the dialog closed or moved to another
+    // Reseller, success or failure alike.
+    const current = () => historyTarget?.id === reseller.id;
     try {
-      history = await api.listResellerCollections(reseller.id);
+      const rows = await api.listResellerCollections(reseller.id);
+      if (current()) history = rows;
     } catch (caught) {
-      historyError = caught instanceof Error ? caught.message : String(caught);
+      if (current()) historyError = caught instanceof Error ? caught.message : String(caught);
     }
   }
 
