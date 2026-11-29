@@ -1,6 +1,7 @@
 # ADR-0086: Owner-initiated Admin App Update from public signed GitHub releases
 
-- Status: Accepted; source-privacy decision superseded by [ADR-0087](0087-source-available-license.md)
+- Status: Accepted; source-privacy decision superseded by [ADR-0087](0087-source-available-license.md);
+  manual-only Client superseded by [ADR-0094](0094-client-update-from-the-server-pc.md)
 - Date: 2026-10-13
 - Deciders: shop owner (product)
 - Relates to: [ADR-0083](0083-install-telemetry.md) (the other sanctioned
