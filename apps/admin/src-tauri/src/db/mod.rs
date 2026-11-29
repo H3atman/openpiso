@@ -103,7 +103,7 @@ pub use voucher_batches::{
 };
 pub use vouchers::{create_voucher, redeem_voucher, void_voucher, vouchers};
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 62;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 63;
 
 pub async fn connect(database_path: &Path, backup_directory: &Path) -> AppResult<SqlitePool> {
     let options = SqliteConnectOptions::new()
@@ -385,6 +385,10 @@ pub(crate) async fn run_migrations(pool: &SqlitePool, backup_directory: &Path) -
             include_str!("../../migrations/0061_voucher_price_tier_default.sql"),
         ),
         (62_i64, include_str!("../../migrations/0062_resellers.sql")),
+        (
+            63_i64,
+            include_str!("../../migrations/0063_voucher_batch_reseller_price.sql"),
+        ),
     ];
     let known_version = migrations.last().map(|(version, _)| *version).unwrap_or(0);
     debug_assert_eq!(known_version, CURRENT_SCHEMA_VERSION);

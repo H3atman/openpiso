@@ -272,16 +272,22 @@ pub async fn redeem_voucher(
     .await?;
 
     // Batch-sold vouchers recognise cash at redemption (ADR-0040):
-    // sold_voucher_redeemed carries cash_flag = true and the cash amount.
-    // Single-mint sold vouchers keep cash_flag = false (cash was booked at mint).
+    // sold_voucher_redeemed carries cash_flag = true and the cash amount, which
+    // is the batch's Reseller Price when it has one, else the card's Face Value
+    // (ADR-0093). Single-mint sold vouchers keep cash_flag = false (cash was
+    // booked at mint).
     let is_batch_sold = batch_id.is_some() && kind == "sold";
-    let sold_amount = if is_batch_sold {
-        sqlx::query_scalar::<_, i64>("SELECT sold_amount_cents FROM vouchers WHERE id = ?")
-            .bind(&voucher_id)
-            .fetch_one(&mut *transaction)
-            .await?
+    let (sold_amount, reseller_id) = if is_batch_sold {
+        sqlx::query_as::<_, (i64, Option<String>)>(
+            "SELECT COALESCE(b.reseller_price_cents, v.sold_amount_cents), b.reseller_id
+             FROM vouchers v JOIN voucher_batches b ON b.id = v.batch_id
+             WHERE v.id = ?",
+        )
+        .bind(&voucher_id)
+        .fetch_one(&mut *transaction)
+        .await?
     } else {
-        0
+        (0, None)
     };
     let event_type = if kind == "sold" {
         "sold_voucher_redeemed"
@@ -305,7 +311,8 @@ pub async fn redeem_voucher(
         "voucher_id": voucher_id,
         "code": voucher_code,
         "kind": kind,
-        "batch_id": batch_id
+        "batch_id": batch_id,
+        "reseller_id": reseller_id
     });
     let audit_event_id = audit::append(&mut transaction, event).await?;
 
