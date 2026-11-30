@@ -9,14 +9,16 @@
 # It checks that the Admin installs, adds its firewall rules, and serves an
 # unconfigured Web Admin; that the Client installs with a running Guard; and
 # that the Client's heartbeat shows up as a Pending PC with the right Approval
-# Code. It never approves the PC. A JSON report lands in -OutDir either way.
+# Code. It approves the PC only for the Client Update leg (below). A JSON report
+# lands in -OutDir either way.
 #
 # Client Update leg (ADR-0094), only when -UpdateKey and -OlderClientDir are
 # both given: the Client installed in step 4 is the OLDER build from
 # -OlderClientDir, whose Guard was compiled with the public half of -UpdateKey
-# (OPENPISO_UPDATE_PUBKEY). After the Pending PC check, the current Client
-# installer from -InstallerDir is signed with -UpdateKey and offered by the
-# running Admin; the leg then watches the Guard replace itself and the Client,
+# (OPENPISO_UPDATE_PUBKEY). After the Pending PC check, the leg approves the PC
+# (the Client reports its Admin endpoint to the Guard only after an accepted
+# heartbeat), the current Client installer from -InstallerDir is signed with
+# -UpdateKey and offered by the running Admin; the leg then watches the Guard replace itself and the Client,
 # and keeps a timeline and the Guard's log lines in -OutDir as evidence. A
 # throwaway standard (non-admin) local user then tries, before and after the
 # update, every way to plant, replace or modify a file in the staging folder
@@ -252,8 +254,8 @@ try {
 
     # 7. The unknown Client's heartbeat (every 5 s) lists it as a Pending PC.
     # It reaches the Admin over loopback by default, or over this machine's
-    # LAN address when Server Discovery answers first. Never approve it: a
-    # registered PC with no time is told to power off.
+    # LAN address when Server Discovery answers first. Only the Client Update
+    # leg approves it (step 8): a registered PC with no time is told to power off.
     $pending = Wait-Until {
         $list = Invoke-RestMethod -Uri "$webAdmin/pcs/pending" -WebSession $web -UseBasicParsing -TimeoutSec 5
         @($list | Where-Object { $_ }) | Select-Object -First 1
@@ -280,6 +282,23 @@ try {
         $updateEvidence.client_running_before = [bool](Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue)
         Add-Check "update_guard_running_before" ($updateEvidence.guard_status_before -eq "Running") "$guardService is $($updateEvidence.guard_status_before)"
         Add-Check "update_client_running_before" $updateEvidence.client_running_before "openpiso-client is running"
+
+        # The Guard polls for updates only once the Client has reported its Admin
+        # endpoint, which needs a heartbeat the Admin accepts, so approve the PC.
+        $approveBody = @{ mac = $pending.mac } | ConvertTo-Json -Compress
+        $approveHeaders = @{ "X-CSRF-Token" = $setup.csrf_token; "Origin" = "http://127.0.0.1:8080" }
+        try {
+            $approved = Invoke-RestMethod -Method Post -Uri "$webAdmin/pcs/pending/approve" -Body $approveBody -ContentType "application/json" `
+                -Headers $approveHeaders -WebSession $web -UseBasicParsing -TimeoutSec 10
+            Add-Check "update_pc_approved" ($null -ne $approved.id) "POST /web-admin/pcs/pending/approve -> $($approved.id)"
+        } catch {
+            if ($failed) { throw }
+            Add-Check "update_pc_approved" $false "POST /web-admin/pcs/pending/approve: $($_.Exception.Message)"
+        }
+        $endpointReported = Wait-Until {
+            @(Get-GuardLogLines | Select-Object -Skip $logBefore | Where-Object { $_ -match "Client reported its Admin endpoint" }).Count -ge 1
+        } 120 2
+        Add-Check "update_endpoint_reported" ([bool]$endpointReported) "Guard log has 'Client reported its Admin endpoint' within 120 s"
 
         # A throwaway standard user (Users group only). The password stays in
         # memory and the account is deleted in `finally`.
@@ -316,7 +335,10 @@ try {
         $installerPaths = @{}
         $coverPaths = @{}
         $finished = $false
-        $deadline = $triggeredAt.AddMinutes(8)
+        # The approved PC has no time, so its Client powers this machine off
+        # once the Admin's shutdown grace (300 s by default) runs out. Give up
+        # well before that; the finally block then stops the Client.
+        $deadline = $triggeredAt.AddMinutes(3)
         while ((Get-Date) -lt $deadline) {
             $guardStatus = "$((Get-Service -Name $guardService -ErrorAction SilentlyContinue).Status)"
             $coverProcs = @(Get-Process -Name "openpiso-update-cover" -ErrorAction SilentlyContinue)
@@ -342,9 +364,14 @@ try {
         New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
         $timeline | Export-Csv -Path (Join-Path $OutDir "client-update-timeline.csv") -NoTypeInformation
         $guardLog = @(Get-GuardLogLines)
-        $guardLog | Select-Object -Skip $logBefore | Where-Object { $_ -match "Client Update|Client Guard starting|Client liveness|Client exit accepted|Tamper Kill" } |
-            Set-Content -Path (Join-Path $OutDir "client-update-guard-log.txt") -Encoding UTF8
-        $updateLines = @(Get-Content (Join-Path $OutDir "client-update-guard-log.txt"))
+        $newLog = @($guardLog | Select-Object -Skip $logBefore)
+        $updateLines = @($newLog | Where-Object { $_ -match "Client Update|Client Guard starting|Client liveness|Client exit accepted|Tamper Kill" })
+        # Always written, even when empty, so the artifact never lacks the file.
+        Set-Content -Path (Join-Path $OutDir "client-update-guard-log.txt") -Value $updateLines -Encoding UTF8
+        if (-not $finished) {
+            # Unfiltered tail, so a timed-out leg explains itself.
+            Set-Content -Path (Join-Path $OutDir "client-update-guard-log-full.txt") -Value @($newLog | Select-Object -Last 80) -Encoding UTF8
+        }
         $updateEvidence.guard_sha256_after = (Get-FileHash -Path $guardExe -Algorithm SHA256).Hash
         $updateEvidence.guard_status_after = "$((Get-Service -Name $guardService).Status)"
         $updateEvidence.client_running_after = [bool](Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue)
@@ -368,7 +395,7 @@ try {
         Add-Check "update_guard_replaced" ($updateEvidence.guard_sha256_after -ne $guardHashBefore) "client-guard.exe hash changed"
         Add-Check "update_guard_running_after" ($updateEvidence.guard_status_after -eq "Running") "$guardService is $($updateEvidence.guard_status_after)"
         Add-Check "update_client_running_after" $updateEvidence.client_running_after "openpiso-client is running"
-        Add-Check "update_cover_closed" $finished "cover gone after the new Client is up (finished within 8 min: $finished)"
+        Add-Check "update_cover_closed" $finished "cover gone after the new Client is up (finished within 3 min: $finished)"
         foreach ($stage in @("Admin names a different version", "signature verified", "Update Cover started", "stopping the Client", "running the installer", "Client exit accepted")) {
             Add-Check "update_log_$($stage -replace '[^A-Za-z]+', '_')" ([bool]($updateLines | Where-Object { $_ -match [regex]::Escape($stage) })) "Guard log has '$stage'"
         }
