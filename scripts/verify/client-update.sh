@@ -11,7 +11,9 @@
 #   is named that version and both files are served byte for byte;
 # - an installer of another version, unreadable bytes, or a missing signature
 #   name no version;
-# - guest time (a coin) and an account sign-in each withdraw the version.
+# - guest time (a coin) and an account sign-in each withdraw the version;
+# - a coin between the poll that named the version and the Guard's re-check
+#   is credited, the re-check names nothing, and the session runs (#68).
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -101,6 +103,34 @@ call signup -H 'Content-Type: application/json' \
 call pc2 "$api/api/pcs/$pc2"
 check "account session bound to $pc2" "$out/pc2.json" '.active_session != null'
 expect "PC with account signed in" "$(poll poll-account $mac2)" absent
+
+echo "== named, then withdrawn by a coin before the Client is stopped (#68)"
+# The Guard polls, is named the version, puts up the Update Cover, then asks
+# once more before stopping the Client. A coin landing in between must make
+# that second answer name nothing, be credited, and leave the session running.
+mac3=aa:bb:cc:dd:ee:03
+pc3=$(register 3 $mac3)
+heartbeat3() {
+  call "hb3-$1" -H 'Content-Type: application/json' -H "X-OpenPiso-Mac: $mac3" \
+    -d '{"hostname":"H","client_version":"0.0.1"}' "$api/api/identity/heartbeat" >/dev/null
+}
+heartbeat3 a; heartbeat3 b
+expect "idle PC, poll before the cover" "$(poll poll-race-named $mac3)" "$version"
+call coin3 -H 'Content-Type: application/json' \
+  -d "{\"device_id\":\"dev-simulator\",\"pc_id\":\"$pc3\",\"amount_cents\":100,\"pulse_count\":1}" \
+  "$api/api/coin-events"
+check "coin in the window credited" "$out/coin3.json" '.seconds_added > 0'
+expect "Guard's re-check after the coin" "$(poll poll-race-recheck $mac3)" absent
+call pc3-start "$api/api/pcs/$pc3"
+check "guest time on $pc3" "$out/pc3-start.json" '.remaining_seconds > 0'
+# The Client never stopped, so it keeps heartbeating and the session runs.
+for i in 1 2 3; do sleep 1; heartbeat3 "run$i"; done
+call pc3-run "$api/api/pcs/$pc3"
+check "session runs: time counts down" "$out/pc3-run.json" \
+  --argjson start "$(jq .remaining_seconds "$out/pc3-start.json")" \
+  '.remaining_seconds > 0 and .remaining_seconds < $start'
+check "session runs: PC in use" "$out/pc3-run.json" '.status == "in_use"'
+expect "poll while the session runs" "$(poll poll-race-later $mac3)" absent
 
 if (( failures > 0 )); then echo "FAILED: $failures check(s)" >&2; exit 1; fi
 echo "PASS"

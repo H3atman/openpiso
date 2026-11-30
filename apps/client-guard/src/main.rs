@@ -422,11 +422,17 @@ fn spawn_poll_thread(shared: Arc<GuardShared>) {
                 })
             {
                 if let Some((url, _mac)) = shared.poll_target() {
-                    match client_update::apply(&url, version) {
-                        Ok(()) => info!(
+                    let still_named = || {
+                        poll_once(&shared).and_then(|state| state.client_version).as_deref()
+                            == Some(version)
+                    };
+                    match client_update::apply(&url, version, still_named) {
+                        Ok(client_update::Outcome::Installed) => info!(
                             target: "openpiso_client_guard::update",
                             "Client Update: finished"
                         ),
+                        // Not a failure: the PC simply stopped being idle.
+                        Ok(client_update::Outcome::StoodDown) => {}
                         Err(error) => {
                             update_retry_at = Some(Instant::now() + UPDATE_RETRY_COOLDOWN);
                             error!(

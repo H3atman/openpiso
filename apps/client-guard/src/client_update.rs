@@ -4,7 +4,8 @@
 //! The order is the safety property. Everything that can fail without cost
 //! (download, signature check, staging the Update Cover) happens before the
 //! Client is touched; a failure there leaves the running Client alone. Only
-//! after the cover is up does the Guard stop the Client and run the installer.
+//! after the cover is up, and the Admin still names the version when asked
+//! once more, does the Guard stop the Client and run the installer.
 //! The installer replaces this very Guard, so the installer and the cover are
 //! separate processes that do not depend on the service staying alive.
 
@@ -109,11 +110,27 @@ fn record_attempt(named_version: &str) -> Result<(), String> {
     fs::write(attempt_path(), json).map_err(|error| format!("write attempt record: {error}"))
 }
 
-/// Run one Client Update against the Admin at `admin_url`. `Ok` means the
-/// installer finished; in practice the service is replaced before this
-/// returns. Every `Err` leaves the Client running or, once it was stopped,
-/// lets the level-triggered relaunch bring it back.
-pub fn apply(admin_url: &str, named_version: &str) -> Result<(), String> {
+/// How one Client Update ended without an error.
+#[derive(Debug)]
+pub enum Outcome {
+    /// The installer finished; in practice the service is replaced first.
+    Installed,
+    /// The Admin stopped naming the version before the Client was stopped (a
+    /// coin or sign-in landed after the poll). Nothing was touched, nothing
+    /// was recorded, and no retry hold applies.
+    StoodDown,
+}
+
+/// Run one Client Update against the Admin at `admin_url`. `still_named` asks
+/// the Admin once more, after the Update Cover is up and before the Client is
+/// stopped, whether it still names `named_version`; `false` (including no
+/// answer) stands the update down. Every `Err` leaves the Client running or,
+/// once it was stopped, lets the level-triggered relaunch bring it back.
+pub fn apply(
+    admin_url: &str,
+    named_version: &str,
+    still_named: impl FnOnce() -> bool,
+) -> Result<Outcome, String> {
     let (host, port) =
         poll::parse_base_url(admin_url).ok_or_else(|| "unusable Admin URL".to_owned())?;
     info!(
@@ -155,13 +172,27 @@ pub fn apply(admin_url: &str, named_version: &str) -> Result<(), String> {
     info!(target: "openpiso_client_guard::update", "Client Update: Update Cover started");
     std::thread::sleep(COVER_PAINT_WAIT);
 
+    // A coin or sign-in may have landed since the poll that named this version.
+    if !still_named() {
+        info!(
+            target: "openpiso_client_guard::update",
+            named_version,
+            "Client Update: the Admin no longer names this version; standing down"
+        );
+        // The Client never stopped, so its lock is already up: close the cover.
+        if let Err(error) = fs::write(update_cover::client_up_marker(), b"") {
+            warn!(target: "openpiso_client_guard::update", %error, "Client Update: could not signal the cover to close");
+        }
+        return Ok(Outcome::StoodDown);
+    }
+
     CLIENT_UPDATING.store(true, Ordering::SeqCst);
     let result = stop_client_and_install(&installer_path, named_version);
     CLIENT_UPDATING.store(false, Ordering::SeqCst);
     result
 }
 
-fn stop_client_and_install(installer_path: &Path, named_version: &str) -> Result<(), String> {
+fn stop_client_and_install(installer_path: &Path, named_version: &str) -> Result<Outcome, String> {
     // The `update` directory exists: `apply` created it for the installer.
     if let Err(error) = record_attempt(named_version) {
         warn!(target: "openpiso_client_guard::update", %error, "Client Update: could not record the attempt");
@@ -181,7 +212,7 @@ fn stop_client_and_install(installer_path: &Path, named_version: &str) -> Result
         return Err(format!("installer exited with {status}"));
     }
     info!(target: "openpiso_client_guard::update", "Client Update: installer finished");
-    Ok(())
+    Ok(Outcome::Installed)
 }
 
 /// End the Client process. `CLIENT_UPDATING` is already set, so the guard loop
