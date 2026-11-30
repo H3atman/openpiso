@@ -1363,14 +1363,7 @@ async fn identity_events(
     let receiver = state.events.subscribe();
     let coin_receiver = state.events.subscribe_coins();
     let screen_changes = state.screen_feeds.changes_for(resolved.id.clone());
-    let mut initial_pc = state
-        .events
-        .stamp_shop_status(state.sessions.enrich_pc(resolved.clone()).await);
-    // Stamp the initial snapshot with the same authoritative power command the
-    // broadcast uses, so a reconnect at zero shows the shutdown countdown
-    // immediately instead of a momentary `active` (ADR-0034).
-    initial_pc.power_state =
-        shutdown::power_state(&initial_pc.status, initial_pc.remaining_seconds);
+    let initial_pc = event_stream_snapshot(&state, resolved.clone()).await;
     let feeds = state.screen_feeds.clone();
     let updates_pc_id = resolved.id.clone();
     let updates = BroadcastStream::new(receiver).filter_map(move |result| {
@@ -1395,10 +1388,7 @@ async fn identity_events(
         let pc_id = screen_pc_id.clone();
         async move {
             let pc = db::pc(&state.pool, &pc_id).await.ok()?;
-            let mut pc = state
-                .events
-                .stamp_shop_status(state.sessions.enrich_pc(pc).await);
-            pc.power_state = shutdown::power_state(&pc.status, pc.remaining_seconds);
+            let pc = event_stream_snapshot(&state, pc).await;
             Some(Ok(sse_pc_event(&pc, capture)))
         }
     });
@@ -1424,6 +1414,18 @@ async fn identity_events(
                 .text("keep-alive"),
         ),
     )
+}
+
+/// A PC snapshot the event stream sends outside the broadcast: session
+/// state, shop status, and the same authoritative power command the broadcast
+/// uses, so a reconnect at zero shows the shutdown countdown immediately
+/// instead of a momentary `active` (ADR-0034).
+async fn event_stream_snapshot(state: &ServerState, pc: Pc) -> Pc {
+    let mut pc = state
+        .events
+        .stamp_shop_status(state.sessions.enrich_pc(pc).await);
+    pc.power_state = shutdown::power_state(&pc.status, pc.remaining_seconds);
+    pc
 }
 
 async fn publish_pc(state: &ServerState, pc_id: &str) {

@@ -42,6 +42,8 @@ pub struct ScreenMonitoringFixture {
     pub(crate) events: EventHub,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) pool: sqlx::SqlitePool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) feeds: ScreenFeeds,
     servers: [tokio::task::JoinHandle<()>; 2],
 }
 
@@ -181,7 +183,7 @@ pub async fn spawn_screen_monitoring_fixture() -> ScreenMonitoringFixture {
     let owner_tokens =
         OwnerTokens::with_clock(Arc::new(move || Instant::now() + *ahead.lock().unwrap()));
     let grant = owner_tokens.issue().await;
-    let owner = screen_monitoring::owner_router(pool.clone(), owner_tokens, feeds);
+    let owner = screen_monitoring::owner_router(pool.clone(), owner_tokens, feeds.clone());
     let (api_url, api_server) = serve(api).await;
     let (owner_url, owner_server) = serve(owner).await;
     ScreenMonitoringFixture {
@@ -192,6 +194,7 @@ pub async fn spawn_screen_monitoring_fixture() -> ScreenMonitoringFixture {
         owner_clock_ahead,
         events,
         pool,
+        feeds,
         servers: [api_server, owner_server],
     }
 }

@@ -5,9 +5,9 @@
 //! enlarged, else at `grid` while some page reports its tile on screen, else
 //! `off`: each PC captures once, at the highest tier any viewer wants. The wanted state rides
 //! on every per-PC event stream update and every heartbeat response
-//! ([`ScreenFeeds::wanted`]). A Client told `grid` opens a capture socket on
-//! `:3210`, is told the tier (again on every change) or `off` down it, and sends Screen Frames up as
-//! binary JPEG messages. The Screens page lists its tiles from
+//! ([`ScreenFeeds::wanted`]). A Client told any tier other than `off` opens a
+//! capture socket on `:3210`, is told the tier (again on every change) or
+//! `off` down it, and sends Screen Frames up as binary JPEG messages. The Screens page lists its tiles from
 //! `GET /web-admin/screens`, holds one viewer socket on `:8080`, reports its
 //! tiles on screen and its enlarged PC up it, and receives those PCs' frames, each prefixed with
 //! its PC id.
@@ -59,6 +59,15 @@ const FRAME_RING: usize = 128;
 /// How often an open viewer socket re-checks its Owner Session.
 const SESSION_RECHECK: Duration = Duration::from_secs(1);
 
+/// How often the Admin pings an open capture socket. A live Client answers
+/// with a pong even while it has no frame to send.
+const CAPTURE_PING: Duration = Duration::from_secs(2);
+
+/// How long a capture socket may go without a message from its Client (a
+/// frame or a pong) before the Admin closes it and frees the PC's slot, so a
+/// Client that vanished without closing cannot hold it.
+const CAPTURE_IDLE: Duration = Duration::from_secs(6);
+
 /// Most tiles one visibility report may name.
 const MAX_VISIBLE_TILES: usize = 512;
 
@@ -81,16 +90,42 @@ impl ScreenCapture {
         }
     }
 
-    /// The shortest gap the Admin accepts between two frames at this tier,
-    /// or `None` when it wants no frames. Below the nominal interval (grid:
-    /// 2 fps, 500 ms; enlarged: 10 fps, 100 ms) so a Client's jitter is not
-    /// thinned away.
-    fn min_frame_gap(self) -> Option<Duration> {
+    /// The frame interval of this tier (grid: 2 fps; enlarged: 10 fps), or
+    /// `None` when the Admin wants no frames.
+    fn frame_interval(self) -> Option<Duration> {
         match self {
             Self::Off => None,
-            Self::Grid => Some(Duration::from_millis(400)),
-            Self::Enlarged => Some(Duration::from_millis(80)),
+            Self::Grid => Some(Duration::from_millis(500)),
+            Self::Enlarged => Some(Duration::from_millis(100)),
         }
+    }
+}
+
+/// Thins one capture socket's frames to its tier's rate on average. Each kept
+/// frame books the next slot one interval on; a frame may come up to a fifth
+/// of an interval early (Client jitter), but early frames cannot add up.
+#[derive(Default)]
+struct Thinning {
+    /// The tier being thinned for and the next frame's slot.
+    due: Option<(ScreenCapture, tokio::time::Instant)>,
+}
+
+impl Thinning {
+    /// Whether to keep a frame arriving `now` while `tier` is wanted.
+    fn keep(&mut self, tier: ScreenCapture, now: tokio::time::Instant) -> bool {
+        let Some(interval) = tier.frame_interval() else {
+            return false;
+        };
+        // A new tier starts its own schedule.
+        let due = match self.due {
+            Some((thinned, due)) if thinned == tier => due,
+            _ => now,
+        };
+        if now + interval / 5 < due {
+            return false;
+        }
+        self.due = Some((tier, due.max(now) + interval));
+        true
     }
 }
 
@@ -98,6 +133,8 @@ impl ScreenCapture {
 #[derive(Default)]
 struct Watching {
     enabled: bool,
+    /// How many times the switch has gone off.
+    switched_off: u64,
     next_viewer: u64,
     viewers: HashMap<u64, VisibilityReport>,
 }
@@ -106,6 +143,10 @@ struct Watching {
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Wanted {
     enabled: bool,
+    /// Counts every off, so a socket opened before one closes even when the
+    /// switch is back on by the time it looks (a `watch` keeps only the
+    /// latest value).
+    switched_off: u64,
     grid: BTreeSet<String>,
     enlarged: BTreeSet<String>,
 }
@@ -133,6 +174,9 @@ pub struct ScreenFeeds {
     supported: Arc<Mutex<HashSet<String>>>,
     /// PCs with an open capture socket; a second one is refused.
     capturing: Arc<Mutex<HashSet<String>>>,
+    /// Held while the switch is stored and published, so the relay follows
+    /// SQLite's order of commits.
+    switching: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ScreenFeeds {
@@ -144,6 +188,7 @@ impl ScreenFeeds {
             frames: broadcast::channel(FRAME_RING).0,
             supported: Arc::default(),
             capturing: Arc::default(),
+            switching: Arc::default(),
         }
     }
 
@@ -208,9 +253,14 @@ impl ScreenFeeds {
 
     fn update<T>(&self, change: impl FnOnce(&mut Watching) -> T) -> T {
         let mut watching = self.watching.lock().unwrap_or_else(PoisonError::into_inner);
+        let was_enabled = watching.enabled;
         let result = change(&mut watching);
+        if was_enabled && !watching.enabled {
+            watching.switched_off += 1;
+        }
         let mut next = Wanted {
             enabled: watching.enabled,
+            switched_off: watching.switched_off,
             ..Wanted::default()
         };
         if watching.enabled {
@@ -309,14 +359,26 @@ async fn capture_socket(
 /// Tell the Client its wanted tier whenever it changes, and publish the
 /// binary messages it sends as that PC's newest Screen Frames, discarding
 /// any the Admin does not want right now or that come faster than the
-/// wanted tier's rate. On `off` the Admin says so and closes the socket.
+/// wanted tier's rate. On `off`, or once the switch has gone off since the
+/// socket opened, the Admin says `off` and closes the socket. It pings the
+/// Client and closes a socket that stays silent for [`CAPTURE_IDLE`].
 async fn relay_capture(mut socket: WebSocket, claim: CaptureClaim, feeds: ScreenFeeds) {
     let pc_id = &claim.1;
     let mut changes = feeds.wanted.subscribe();
+    let opened_in = changes.borrow().switched_off;
     let mut told = None;
-    let mut last_published: Option<tokio::time::Instant> = None;
+    let mut thinning = Thinning::default();
+    let mut ping = tokio::time::interval(CAPTURE_PING);
+    let mut heard = tokio::time::Instant::now();
     loop {
-        let wanted = changes.borrow_and_update().capture(pc_id);
+        let wanted = {
+            let shop = changes.borrow_and_update();
+            if shop.switched_off == opened_in {
+                shop.capture(pc_id)
+            } else {
+                ScreenCapture::Off
+            }
+        };
         if told != Some(wanted) {
             if socket
                 .send(Message::Text(wanted.as_str().into()))
@@ -327,27 +389,41 @@ async fn relay_capture(mut socket: WebSocket, claim: CaptureClaim, feeds: Screen
             }
             if wanted == ScreenCapture::Off {
                 let _ = socket.send(Message::Close(None)).await;
+                // Read on until the Client closes too, so a pong or frame
+                // already on its way is not answered with a reset that
+                // would hide the `off` from it.
+                let _ = tokio::time::timeout(CAPTURE_PING, async {
+                    while let Some(Ok(_)) = socket.recv().await {}
+                })
+                .await;
                 return;
             }
             told = Some(wanted);
         }
         tokio::select! {
             changed = changes.changed() => if changed.is_err() { return },
-            message = socket.recv() => match message {
-                Some(Ok(Message::Binary(jpeg))) => {
-                    // Judged by the wanted state now, which may have changed
-                    // since the Client was last told.
-                    let gap = changes.borrow().capture(pc_id).min_frame_gap();
-                    let now = tokio::time::Instant::now();
-                    if gap.is_some_and(|gap| last_published.is_none_or(|at| now - at >= gap)) {
-                        last_published = Some(now);
-                        // No receivers is fine: nobody is watching right now.
-                        let _ = feeds.frames.send((pc_id.clone(), jpeg));
-                    }
+            _ = ping.tick() => {
+                let ping = tokio::time::timeout(CAPTURE_IDLE, socket.send(Message::Ping(Bytes::new())));
+                if heard.elapsed() >= CAPTURE_IDLE || !matches!(ping.await, Ok(Ok(()))) {
+                    return;
                 }
-                Some(Ok(_)) => {}
-                Some(Err(_)) | None => return,
-            },
+            }
+            message = socket.recv() => {
+                heard = tokio::time::Instant::now();
+                match message {
+                    Some(Ok(Message::Binary(jpeg))) => {
+                        // Judged by the wanted state now, which may have
+                        // changed since the Client was last told.
+                        let tier = changes.borrow().capture(pc_id);
+                        if thinning.keep(tier, heard) {
+                            // No receivers is fine: nobody is watching right now.
+                            let _ = feeds.frames.send((pc_id.clone(), jpeg));
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => return,
+                }
+            }
         }
     }
 }
@@ -413,6 +489,7 @@ async fn set_switch(
     input: Result<Json<Switch>, JsonRejection>,
 ) -> Result<Json<Switch>, AppError> {
     let Json(input) = input.map_err(|error| AppError::InvalidInput(error.body_text()))?;
+    let _switching = state.feeds.switching.lock().await;
     let enabled = db::screen_monitoring::set_enabled(&state.pool, input.enabled).await?;
     state.feeds.update(|watching| watching.enabled = enabled);
     Ok(Json(Switch { enabled }))
@@ -566,11 +643,48 @@ fn tagged(pc_id: &str, jpeg: &[u8]) -> Option<Message> {
     Some(Message::Binary(message.into()))
 }
 
+/// When an open viewer socket must close: the switch went off after it
+/// opened, or its Owner Session ended.
+struct Revocation {
+    changes: watch::Receiver<Wanted>,
+    opened_in: u64,
+    session_check: tokio::time::Interval,
+    owner_tokens: OwnerTokens,
+    owner_token: String,
+}
+
+impl Revocation {
+    /// Resolves once the socket must close. Cancel-safe, so it can race
+    /// anything the relay is waiting on, a stalled send included.
+    async fn revoked(&mut self) {
+        loop {
+            let open = {
+                let shop = self.changes.borrow_and_update();
+                shop.enabled && shop.switched_off == self.opened_in
+            };
+            if !open {
+                return;
+            }
+            tokio::select! {
+                changed = self.changes.changed() => if changed.is_err() { return },
+                _ = self.session_check.tick() => {
+                    // Expiry is otherwise judged only when a request arrives.
+                    if self.owner_tokens.csrf_for(&self.owner_token).await.is_none() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Forward the Screen Frames of the PCs this viewer watches (tiles on screen
 /// and the enlarged PC), newest first by acknowledgement ([`Outbox`]), until the viewer
 /// leaves, sends something that is not a [`ViewerMessage`], the switch goes
 /// off, or its Owner Session ends. Sends are awaited, so nothing queues
-/// behind a slow page. Nothing the page sends counts as human input.
+/// behind a slow page, and raced against [`Revocation`], so a stalled page
+/// cannot hold its PCs past the switch or its session. Nothing the page sends
+/// counts as human input.
 async fn relay_viewer(
     mut socket: WebSocket,
     feeds: ScreenFeeds,
@@ -578,7 +692,15 @@ async fn relay_viewer(
     owner_token: String,
 ) {
     let mut frames = feeds.frames.subscribe();
-    let mut changes = feeds.wanted.subscribe();
+    let changes = feeds.wanted.subscribe();
+    let opened_in = changes.borrow().switched_off;
+    let mut revocation = Revocation {
+        changes,
+        opened_in,
+        session_check: tokio::time::interval(SESSION_RECHECK),
+        owner_tokens,
+        owner_token,
+    };
     let id = feeds.update(|watching| {
         watching.next_viewer += 1;
         watching
@@ -589,21 +711,11 @@ async fn relay_viewer(
     let _guard = ViewerGuard(feeds.clone(), id);
     let mut watched = HashSet::new();
     let mut outbox = Outbox::default();
-    let mut session_check = tokio::time::interval(SESSION_RECHECK);
     loop {
-        if !changes.borrow_and_update().enabled {
-            let _ = socket.send(Message::Close(None)).await;
-            return;
-        }
         let send = tokio::select! {
-            changed = changes.changed() => if changed.is_err() { return } else { None },
-            _ = session_check.tick() => {
-                // Expiry is otherwise judged only when a request arrives.
-                if owner_tokens.csrf_for(&owner_token).await.is_none() {
-                    let _ = socket.send(Message::Close(None)).await;
-                    return;
-                }
-                None
+            () = revocation.revoked() => {
+                say_goodbye(&mut socket).await;
+                return;
             }
             frame = frames.recv() => match frame {
                 Ok((pc_id, jpeg)) if watched.contains(&pc_id) => outbox.offer(pc_id, jpeg),
@@ -614,7 +726,7 @@ async fn relay_viewer(
                 Some(Ok(Message::Text(text))) => {
                     match serde_json::from_str::<ViewerMessage>(text.as_str()) {
                         Ok(ViewerMessage::Visible(report))
-                            if report.visible.len() <= MAX_VISIBLE_TILES =>
+                            if report.watched().len() <= MAX_VISIBLE_TILES =>
                         {
                             watched = report.watched();
                             outbox.keep_only(&watched);
@@ -625,21 +737,33 @@ async fn relay_viewer(
                         }
                         Ok(ViewerMessage::Ack(Acknowledgement { ack })) => outbox.acknowledge(&ack),
                         _ => {
-                            let _ = socket.send(Message::Close(None)).await;
+                            say_goodbye(&mut socket).await;
                             return;
                         }
                     }
                 }
-                Some(Ok(_)) => None,
-                Some(Err(_)) | None => return,
+                // The library answers pings itself.
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => None,
+                Some(Ok(Message::Binary(_))) => {
+                    say_goodbye(&mut socket).await;
+                    return;
+                }
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
             },
         };
         if let Some(message) = send.and_then(|(pc_id, jpeg)| tagged(&pc_id, &jpeg)) {
-            if socket.send(message).await.is_err() {
-                return;
+            tokio::select! {
+                sent = socket.send(message) => if sent.is_err() { return },
+                // A stalled page is dropped without a goodbye.
+                () = revocation.revoked() => return,
             }
         }
     }
+}
+
+/// Send a close frame to a page, but never wait on a stalled one.
+async fn say_goodbye(socket: &mut WebSocket) {
+    let _ = tokio::time::timeout(SESSION_RECHECK, socket.send(Message::Close(None))).await;
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -1688,6 +1812,196 @@ mod tests {
         assert_eq!(told_after.as_deref(), Some("grid"));
         assert_eq!(wanted_after, "grid");
         assert_eq!(after, ["pc-01pc-01 after"]);
+    }
+
+    #[tokio::test]
+    async fn a_capture_socket_that_goes_silent_frees_its_pc_for_the_restarted_client() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        let (_viewer, vanished, _capture02) = watching_two(&admin).await;
+
+        // The Client vanished without closing: its socket is never read again,
+        // so it answers no ping. Its restarted Client is refused at first...
+        let started = tokio::time::Instant::now();
+        let at_once = open_capture(&admin).await.err();
+        transcript.note("restarted Client at once refused with", at_once);
+        assert_eq!(at_once, Some(409));
+        // ...and gets the PC back once the Admin gives up on the silent one.
+        let deadline = started + super::CAPTURE_IDLE + WAIT;
+        let mut restarted = loop {
+            match open_capture(&admin).await {
+                Ok(socket) => break socket,
+                Err(409) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(status) => panic!("restarted Client refused with {status}"),
+            }
+        };
+        let reclaimed_after = started.elapsed();
+        transcript.note(
+            "restarted Client reclaimed the PC after (ms)",
+            reclaimed_after.as_millis(),
+        );
+        drop(vanished);
+
+        // A Client that keeps reading answers the pings, so it keeps its
+        // socket through a quiet spell longer than the idle deadline.
+        assert_eq!(told(&mut restarted).await.as_deref(), Some("grid"));
+        let quiet = super::CAPTURE_IDLE + Duration::from_secs(2);
+        let closed = tokio::time::timeout(quiet, async {
+            loop {
+                match restarted.next().await {
+                    Some(Ok(tungstenite::Message::Close(_)) | Err(_)) | None => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await
+        .is_ok();
+        transcript.note(
+            "a reading Client, quiet past the idle deadline: closed",
+            closed,
+        );
+        transcript.write("silent-capture-socket");
+        assert!(reclaimed_after <= super::CAPTURE_IDLE + WAIT);
+        assert!(!closed);
+    }
+
+    #[tokio::test]
+    async fn a_quick_off_then_on_still_closes_every_socket() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        let (mut viewer, mut capture01, _capture02) = watching_two(&admin).await;
+
+        // Off and on again before either relay runs: a `watch` keeps only
+        // the latest value, so each relay must notice the off anyway.
+        admin.feeds.update(|watching| watching.enabled = false);
+        admin.feeds.update(|watching| watching.enabled = true);
+        let viewer_closed = closed_by_admin(&mut viewer).await;
+        let capture_told = told(&mut capture01).await;
+        let capture_closed = closed_by_admin(&mut capture01).await;
+        transcript.note("viewer socket closed", viewer_closed);
+        transcript.note("capture socket told", &capture_told);
+        transcript.note("capture socket closed", capture_closed);
+        transcript.write("quick-off-on");
+        assert!(viewer_closed);
+        assert_eq!(capture_told.as_deref(), Some("off"));
+        assert!(capture_closed);
+    }
+
+    #[tokio::test]
+    async fn a_viewer_report_naming_more_than_512_pcs_or_a_binary_message_closes_it() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        assert!(admin.set_enabled(true).await.status().is_success());
+        let ids: Vec<String> = (0..super::MAX_VISIBLE_TILES)
+            .map(|n| format!("pc-{n:03}"))
+            .collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        async fn closes_after(
+            admin: &ScreenMonitoringFixture,
+            message: tungstenite::Message,
+        ) -> bool {
+            let mut viewer = open_viewer(admin).await.expect("viewer should open");
+            viewer.send(message).await.expect("message should send");
+            closed_by_admin(&mut viewer).await
+        }
+        let report = |enlarged: &str| {
+            let report = serde_json::json!({ "visible": ids, "enlarged": enlarged });
+            tungstenite::Message::Text(report.to_string().into())
+        };
+        let cases = [
+            (
+                "512 ids, enlarged among them",
+                closes_after(&admin, report(ids[0])).await,
+            ),
+            (
+                "512 ids and a distinct enlarged",
+                closes_after(&admin, report("pc-999")).await,
+            ),
+            (
+                "a binary message",
+                closes_after(&admin, tungstenite::Message::Binary(b"{}".to_vec().into())).await,
+            ),
+        ];
+        transcript.note("closed by the Admin", cases);
+        transcript.write("viewer-report-rules");
+        assert_eq!(cases.map(|(_, closed)| closed), [false, true, true]);
+    }
+
+    #[tokio::test]
+    async fn an_expired_owner_session_releases_a_viewer_stalled_mid_send() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        let [pc01, ..] = ScreenMonitoringFixture::MACS;
+        let (mut viewer, mut capture01, _capture02) = watching_two(&admin).await;
+        enlarge(&mut viewer, &[], Some("pc-01")).await;
+        assert_eq!(told(&mut capture01).await.as_deref(), Some("enlarged"));
+
+        // The page acknowledges every frame but never reads one, so the Admin's
+        // sends of large frames stall once the socket buffers are full.
+        let (mut acks, _unread) = viewer.split();
+        let feeding = tokio::spawn(async move {
+            let frame = vec![b'j'; super::MAX_FRAME_BYTES - 1024];
+            loop {
+                if capture01
+                    .send(tungstenite::Message::Binary(frame.clone().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let ack = serde_json::json!({ "ack": "pc-01" }).to_string();
+                let _ = acks.send(tungstenite::Message::Text(ack.into())).await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        admin.advance_owner_clock(crate::auth::OWNER_IDLE_LIMIT + Duration::from_secs(1));
+        let wanted_after = wanted_soon(&admin, pc01, "off").await;
+        feeding.abort();
+        transcript.note(
+            "stalled viewer, session expired: pc-01 wanted",
+            &wanted_after,
+        );
+        transcript.write("stalled-viewer-expiry");
+        assert_eq!(wanted_after, "off");
+    }
+
+    #[tokio::test]
+    async fn frames_just_over_the_old_minimum_gap_are_thinned_to_two_per_second() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        let (mut viewer, mut capture01, _capture02) = watching_two(&admin).await;
+
+        // A frame every 410 ms for 4 s: 2.4 fps, above the grid rate of 2.
+        let sender = tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            let mut n = 0;
+            while started.elapsed() < Duration::from_secs(4) {
+                send_frames(&mut capture01, [format!("frame {n}")]).await;
+                n += 1;
+                tokio::time::sleep(Duration::from_millis(410)).await;
+            }
+            (n, capture01)
+        });
+        let mut received = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_millis(4100), async {
+            while let Some(Ok(message)) = viewer.next().await {
+                if let tungstenite::Message::Binary(frame) = message {
+                    received.push(String::from_utf8_lossy(&frame[6..]).into_owned());
+                    ack(&mut viewer, "pc-01").await;
+                }
+            }
+        })
+        .await;
+        let (sent, _capture01) = sender.await.expect("sender");
+        transcript.note("frames sent every 410 ms over 4 s", sent);
+        transcript.note("relayed", &received);
+        transcript.write("rate-thinned-on-average");
+        // 2 fps over 4 s, plus the first frame.
+        assert!((7..=9).contains(&received.len()), "{received:?}");
     }
 
     #[tokio::test]

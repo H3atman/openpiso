@@ -243,7 +243,8 @@ See [ADR-0094](adr/0094-screen-monitoring.md).
 
 One PC's live picture within **Screen Monitoring**, shown for any PC whose
 Client is online regardless of session state. It covers the PC's primary
-display only, and is live only while its tile is visible to a watching owner.
+display only, and is live only while a watching owner has its tile on screen
+or has it enlarged.
 _Avoid_: Stream, Screenshot, Remote Control Session.
 
 ### Screen Frame **(decided)**

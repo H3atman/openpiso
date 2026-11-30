@@ -381,13 +381,18 @@ Control. Everything lives in `apps/admin/src-tauri/src/screen_monitoring.rs`
   Client opens no listener.
 - **Capture guards.** One capture socket per PC (`409` for a second). The PC
   is found by bound MAC alone, so frames are not evidence. 512 KB message and
-  frame cap. Frames for a PC not wanted right now, or faster than the current
-  tier (400 ms grid, 80 ms enlarged), are discarded on receipt.
+  frame cap. Frames for a PC not wanted right now are discarded on receipt,
+  and the rest are thinned to the current tier's rate on average (2 fps grid,
+  10 fps enlarged, a fifth of an interval early allowed for jitter). The Admin
+  pings every 2 s and closes a socket silent for 6 s, so a vanished Client
+  cannot hold its PC's slot.
 - **Fan-out.** Kept frames go into one in-memory broadcast ring (128). Each
   viewer relay forwards only its own watched PCs, newest frame wins by
   acknowledgement: one unacknowledged frame per PC, later ones replace the
-  held one. The relay re-checks the Owner Session every second and closes on
-  expiry; frames and acks are not human input.
+  held one. The relay re-checks the Owner Session every second, also while a
+  send to a stalled page waits, and closes on expiry; frames and acks are not
+  human input. Both relays close on any switch-off since they opened, even
+  one undone before they ran.
 - **Nothing durable.** No table, file, or Audit Log entry holds frames or
   watching; only the switch change is audited
   (`screen_monitoring_settings_updated`). Client support
