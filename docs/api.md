@@ -1040,6 +1040,12 @@ Returns all visible PCs (the dashboard's PC list). Each PC includes nullable
 A positive value means the Client clock is behind; Web Admin shows a standing
 inline advisory when the absolute value exceeds 60 seconds.
 
+Each PC also includes nullable `client_version`, the Client version it last
+reported in a Heartbeat, and `client_version_differs`, the Admin's verdict that
+this version is reported and differs from the Admin's own (ADR-0094). The mark
+is for the Owner only; such a PC stays rentable. Web Admin shows both and
+computes neither.
+
 `GET /api/pcs/:id`
 
 Returns one PC or `404` when the ID is unknown. Owner/web-admin only —

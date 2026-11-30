@@ -1396,7 +1396,6 @@ async fn identity_events(
         mac.as_deref(),
         &peer.ip().to_string(),
         "sse-events",
-        env!("CARGO_PKG_VERSION"),
     )
     .await?
     {
