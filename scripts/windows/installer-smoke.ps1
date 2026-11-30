@@ -227,7 +227,10 @@ try {
         $coverWithGuardDown = $false
         $guardDownSeen = $false
         $finished = $false
-        $deadline = $triggeredAt.AddMinutes(8)
+        # The approved PC has no time, so its Client powers this machine off
+        # once the Admin's shutdown grace (300 s by default) runs out. Give up
+        # well before that; the finally block then stops the Client.
+        $deadline = $triggeredAt.AddMinutes(3)
         while ((Get-Date) -lt $deadline) {
             $guardStatus = "$((Get-Service -Name $guardService -ErrorAction SilentlyContinue).Status)"
             $cover = [bool](Get-Process -Name "openpiso-update-cover" -ErrorAction SilentlyContinue)
@@ -273,7 +276,7 @@ try {
         Add-Check "update_guard_replaced" ($updateEvidence.guard_sha256_after -ne $guardHashBefore) "client-guard.exe hash changed"
         Add-Check "update_guard_running_after" ($updateEvidence.guard_status_after -eq "Running") "$guardService is $($updateEvidence.guard_status_after)"
         Add-Check "update_client_running_after" $updateEvidence.client_running_after "openpiso-client is running"
-        Add-Check "update_cover_closed" $finished "cover gone after the new Client is up (finished within 8 min: $finished)"
+        Add-Check "update_cover_closed" $finished "cover gone after the new Client is up (finished within 3 min: $finished)"
         foreach ($stage in @("Admin names a different version", "signature verified", "Update Cover started", "stopping the Client", "running the installer", "Client exit accepted")) {
             Add-Check "update_log_$($stage -replace '[^A-Za-z]+', '_')" ([bool]($updateLines | Where-Object { $_ -match [regex]::Escape($stage) })) "Guard log has '$stage'"
         }
