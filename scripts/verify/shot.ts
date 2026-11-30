@@ -144,7 +144,9 @@ async function until(expression: string): Promise<void> {
   throw new Error("timed out; still falsy");
 }
 
-// A real mouse click at the centre of the first element matching the selector.
+// A real mouse click at the centre of the first element matching the selector,
+// once that point hits the element and has stayed put for one poll (layout
+// can still be moving after a navigation or viewport change).
 async function click(selector: string): Promise<void> {
   const deadline = Date.now() + stepTimeoutMs;
   const find = `(() => {
@@ -152,12 +154,18 @@ async function click(selector: string): Promise<void> {
     if (!el) return null;
     el.scrollIntoView({ block: "center" });
     const b = el.getBoundingClientRect();
-    return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+    const at = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+    return el.contains(document.elementFromPoint(at.x, at.y)) ? at : null;
   })()`;
   let at: { x: number; y: number } | null = null;
+  let seen: { x: number; y: number } | null = null;
   while (!at && Date.now() < deadline) {
-    at = await evaluate<{ x: number; y: number } | null>(find);
-    if (!at) await Bun.sleep(100);
+    const found = await evaluate<{ x: number; y: number } | null>(find);
+    if (found && seen && found.x === seen.x && found.y === seen.y) at = found;
+    else {
+      seen = found;
+      await Bun.sleep(100);
+    }
   }
   if (!at) throw new Error("timed out; no element matches");
   for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
@@ -184,7 +192,9 @@ async function run(step: string, arg: string): Promise<void> {
     case "viewport": {
       const [width, height] = arg.split("x").map(Number);
       await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 768 });
-      return;
+      // The override applies asynchronously; a click right after it would
+      // aim at the old layout.
+      return until(`window.innerWidth === ${width} && window.innerHeight === ${height}`);
     }
     case "scroll":
       return until(`(() => {
