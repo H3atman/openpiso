@@ -1,8 +1,11 @@
 # Releasing Windows Installers and Admin App Updates
 
 Windows x64, stable releases. See [ADR-0086](adr/0086-admin-app-update.md).
-Admin has signed App Updates. The published Client installer includes Client Guard
-and remains manual-install only (`perMachine`, UAC); diskless images remain manual.
+Admin has signed App Updates. The Admin installer carries the signed Client
+installer of its own version, and each PC's Client Guard brings its Client to that
+version ([ADR-0094](adr/0094-client-update-from-the-server-pc.md)). The published
+Client installer includes Client Guard and is still installed by hand once per PC
+(`perMachine`, UAC).
 Source is public under PolyForm Shield 1.0.0 (source-available, not OSI open
 source); installed Admins read public releases anonymously.
 
@@ -96,11 +99,17 @@ CI:
    and agreement with `CURRENT_SCHEMA_VERSION`. Unregistered SQL files do not count.
    This is the highest `_openpiso_migrations.version` the tagged Admin can apply;
    no live shop database is opened by CI.
-5. Builds web admin, then Admin via `tauri-action`, with minisign secrets, NSIS
-   `currentUser`, and updater artifacts enabled. Then builds Client via the same
-   action and target, with `perMachine` NSIS and its Guard service. Client has no
-   updater artifacts and needs no updater signing environment. Both Cargo members
-   share `target/x86_64-pc-windows-msvc/release/bundle/nsis`.
+5. Builds web admin, then Client via `tauri-action`, with `perMachine` NSIS and its
+   Guard service; the Guard compiles in the Admin's updater public key.
+   `scripts/stage-client-payload.ts` then refuses the test-only
+   `OPENPISO_UPDATE_PUBKEY` override and a Guard that does not carry that key,
+   signs the Client installer with the minisign secrets, and verifies the
+   signature against the Admin's public key into `dist/client-update/`. Admin is
+   built last via the same action and target, with minisign secrets, NSIS
+   `currentUser`, updater artifacts enabled, and
+   `src-tauri/tauri.client-update.conf.json`, which installs that folder as
+   `client-update/` beside `openpiso-admin.exe`. Both Cargo members share
+   `target/x86_64-pc-windows-msvc/release/bundle/nsis`.
 6. Composes the body from the committed notes. When schema rose, adds a deterministic
    database-change / no cross-schema rollback warning. Schema regression is refused.
    The same final notes appear in the body and both manifests.
@@ -207,8 +216,10 @@ Existing 0.11.x shops without the updater need **one manual sideload** of an
 updater-enabled installer first. Offline shops may keep sideloading; turn off
 automatic checks on metered/restricted connections. See
 [installation](installation.md#admin-app-update-adr-0086) and its Pre-Migration
-Backup recovery procedure. App Updates never install Client or Client Guard;
-download the Client installer from the same release and install it manually.
+Backup recovery procedure. An App Update never installs the Client itself: the
+updated Admin carries the new Client, and each PC's Client Guard installs it
+(Client Update, ADR-0094). The first release with Client Update still has to be
+installed by hand on each PC (and the diskless image re-saved once).
 
 ## Forking / your own releases
 

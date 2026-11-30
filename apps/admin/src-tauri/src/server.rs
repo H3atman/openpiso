@@ -1124,13 +1124,15 @@ async fn guard_state(
 }
 
 /// The Client version this PC should run (ADR-0094): the Admin's own, named
-/// only when the Admin carries a Client and the PC has no session of any kind.
+/// only when the installer the Admin carries is that version and the PC has no
+/// session of any kind.
 /// The Admin alone decides timing; the Guard acts on what it is told.
 async fn client_version_for(
     state: &ServerState,
     pc_id: Option<&str>,
 ) -> Result<Option<String>, AppError> {
-    let Some(version) = client_update::carried_version() else {
+    let carried = tokio::task::spawn_blocking(client_update::carried_version).await;
+    let Ok(Some(version)) = carried else {
         return Ok(None);
     };
     if let Some(pc_id) = pc_id {
@@ -1396,7 +1398,6 @@ async fn identity_events(
         mac.as_deref(),
         &peer.ip().to_string(),
         "sse-events",
-        env!("CARGO_PKG_VERSION"),
     )
     .await?
     {

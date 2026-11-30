@@ -221,6 +221,9 @@ FunctionEnd
   Pop $R7
   Sleep 2000  ; Give it a moment to stop gracefully
   Delete "${GUARD_BACKUP}"
+  ; The Guard's Client Update staging folder (ADR-0094) is not an installed
+  ; file, so the template would leave it and with it $INSTDIR behind.
+  RMDir /r /REBOOTOK "$INSTDIR\update"
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

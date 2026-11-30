@@ -24,7 +24,9 @@ Which areas have a script in `scripts/verify/`. What passed, when and at which s
 | Reseller Collection: partial payment, cap, history | `POST :8080/web-admin/cash-collections` (`kind: reseller`), `GET /web-admin/resellers/{id}/collections`, `/admin/resellers` | owner session; the `resellers.sh` setup | `resellers.sh` `collect` (`shot.ts`) |
 | Archived Reseller: refused on a new batch, cards redeem, payment recorded | `POST :8080/web-admin/resellers/{id}/archive`, `POST /web-admin/cash-collections`, `/admin/resellers` | owner session | `resellers.sh` `archive` (`shot.ts`) |
 | Sales on the right business day, Monday week and per-PC range across a New Year | `POST :3210/api/coin-events` under `run --clock`, `POST :8080/web-admin/reports/summary`, `/web-admin/reports/pc-sales` | owner session; `--clock` | `sales-calendar.sh` |
-| Client heartbeat, Pending PC approval | `POST :3210/api/identity/heartbeat`, `POST :8080/web-admin/pcs/pending/approve` | `X-OpenPiso-Mac` header (a proxy for the Client) | none: no script yet |
+| Client Update: named version, payload served, withdrawn by guest time or sign-in | `POST :3210/api/guard/state`, `GET /api/client-update/installer{,.sig}` | `$OPENPISO_CLIENT_PAYLOAD_DIR` (set per run); stand-in installers from `fake-client-installer.ts` | `client-update.sh` |
+| Client heartbeat, Pending PC approval | `POST :3210/api/identity/heartbeat`, `POST :8080/web-admin/pcs/pending/approve` | `X-OpenPiso-Mac` header (a proxy for the Client); distinct loopback source IPs via `curl --interface 127.0.0.N` | `client-version.sh` |
+| Client version in the PC list: reported version, differs mark, stays rentable, mark clears; keepalive leaves it | `GET :8080/web-admin/dashboard`, `GET :3210/api/pcs/{id}`, `/admin/dashboard` | owner session; two approved PCs and one silent | `client-version.sh` (`shot.ts`) |
 | Accounts, transfers, points, vouchers, wheel, promo, attendance | `:3210/api/accounts/*` and peers | account bearer token | none: no script yet |
 | Owner settings, shop hours, economy, reports, audit, manual adjustment | `:8080/web-admin/*` | owner session | none: no script yet |
 | Coin from a real device id | `POST :3210/api/coin-events` with `signature` | a `coin_devices` row, which no HTTP route creates | none: needs a row inserted by hand |
@@ -42,3 +44,4 @@ Things a run had to fake.
 - `shot.ts` renders at a fixed 1280 px width, so owner pages are never screenshotted at phone width.
 - `shot.ts` cannot type into a field, so the Record payment dialog is driven only at its pre-filled full amount; partial payments and notes go through the API.
 - The kiosk page is never rendered or observed (the webview renders to Xvfb unseen; the page is blank without the Vite dev server).
+- `client-update.sh` serves stand-in installers (a minimal PE holding only the version resource), not a real NSIS Client installer, and a random signature; the Guard's side is not exercised.

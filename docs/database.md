@@ -115,6 +115,13 @@ Admin-side keepalives leave it untouched. NULL — never reported — reads as
 unsupported or unknown and can never create a Guard Alert. The column is
 diagnostic only: no authority path reads it.
 
+Migration `0065_pc_client_version.sql` adds nullable `pcs.client_version`
+(ADR-0094). Each Client Heartbeat from a registered PC stores the version it
+carries; body-less Admin-side keepalives leave it untouched. NULL means the PC
+has never reported one. The `Pc` JSON derives `client_version_differs` from it
+(reported and not the Admin's own version). The column is diagnostic only: a
+PC on a different version stays rentable, and no authority path reads it.
+
 ### Operational Audit Log Notices
 
 The operational Audit Log events admitted by ADR-0058 are immutable

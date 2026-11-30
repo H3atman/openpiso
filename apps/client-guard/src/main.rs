@@ -422,11 +422,17 @@ fn spawn_poll_thread(shared: Arc<GuardShared>) {
                 })
             {
                 if let Some((url, _mac)) = shared.poll_target() {
-                    match client_update::apply(&url, version) {
-                        Ok(()) => info!(
+                    let still_named = || {
+                        poll_once(&shared).and_then(|state| state.client_version).as_deref()
+                            == Some(version)
+                    };
+                    match client_update::apply(&url, version, still_named) {
+                        Ok(client_update::Outcome::Installed) => info!(
                             target: "openpiso_client_guard::update",
                             "Client Update: finished"
                         ),
+                        // Not a failure: the PC simply stopped being idle.
+                        Ok(client_update::Outcome::StoodDown) => {}
                         Err(error) => {
                             update_retry_at = Some(Instant::now() + UPDATE_RETRY_COOLDOWN);
                             error!(
@@ -562,11 +568,10 @@ fn run_guard_loop() {
                 relaunch_retries = 0;
                 clear_end_session_notice();
                 // The Update Cover waits for this marker (ADR-0094).
-                let marker = update_cover::client_up_marker();
-                if let Some(directory) = marker.parent() {
-                    let _ = std::fs::create_dir_all(directory);
+                if let Ok(directory) = client_update::staging_dir() {
+                    let _ = std::fs::create_dir_all(&directory);
+                    let _ = std::fs::write(directory.join(update_cover::CLIENT_UP_MARKER), b"");
                 }
-                let _ = std::fs::write(&marker, b"");
                 shared.set_client_connected(true);
                 shared.set_disarmed(false);
                 info!(target: "openpiso_client_guard", "Client liveness established");

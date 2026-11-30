@@ -165,7 +165,9 @@ final installers into:
 The local offline build explicitly overrides Admin's
 `bundle.createUpdaterArtifacts` to `false`, so sideload installers need no signing
 key. It does not change the shipped verification key or weaken App Update's
-signature checks. Do not use that override for CI releases.
+signature checks. Do not use that override for CI releases. Its Admin installer
+carries no Client payload, so it offers no Client Update; only the release
+workflow stages one (see [releasing](releasing.md)).
 
 ### Windows installer smoke test (CI)
 

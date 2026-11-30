@@ -1040,6 +1040,12 @@ Returns all visible PCs (the dashboard's PC list). Each PC includes nullable
 A positive value means the Client clock is behind; Web Admin shows a standing
 inline advisory when the absolute value exceeds 60 seconds.
 
+Each PC also includes nullable `client_version`, the Client version it last
+reported in a Heartbeat, and `client_version_differs`, the Admin's verdict that
+this version is reported and differs from the Admin's own (ADR-0094). The mark
+is for the Owner only; such a PC stays rentable. Web Admin shows both and
+computes neither.
+
 `GET /api/pcs/:id`
 
 Returns one PC or `404` when the ID is unknown. Owner/web-admin only —
@@ -1320,6 +1326,16 @@ an error — a Guard that cannot be identified is never left guessing. The one
 exception is a poll that carries a `forwarded` batch from such a sender, which
 is refused with `401` so its lines are never acknowledged for something Admin
 never stored.
+
+`client_version` (Client Update,
+[ADR-0094](adr/0094-client-update-from-the-server-pc.md)) is present only when
+the PC has no session of any kind (no guest time, no signed-in account), the
+Admin carries a signature file, and the `ProductVersion` read from the version
+resource of the Client installer it carries equals the Admin's own version.
+A missing, incomplete or unreadable payload, or one of another version, names
+nothing. The installer and its signature are served byte for byte on
+`GET /api/client-update/installer` and `GET /api/client-update/installer.sig`
+(`404` when absent).
 
 The endpoint resolves the PC read-only by MAC. Unlike the heartbeat it can
 never create, bind, or rebind a `pcs` row, and it writes no session, money,

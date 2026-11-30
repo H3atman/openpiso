@@ -4,14 +4,15 @@
 //! The order is the safety property. Everything that can fail without cost
 //! (download, signature check, staging the Update Cover) happens before the
 //! Client is touched; a failure there leaves the running Client alone. Only
-//! after the cover is up does the Guard stop the Client and run the installer.
+//! after the cover is up, and the Admin still names the version when asked
+//! once more, does the Guard stop the Client and run the installer.
 //! The installer replaces this very Guard, so the installer and the cover are
 //! separate processes that do not depend on the service staying alive.
 
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +20,7 @@ use minisign_verify::{PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
-use crate::{endpoint, poll, relauncher, update_cover};
+use crate::{poll, relauncher, update_cover};
 
 /// The release public key, compiled in by `build.rs`. Still wrapped in the
 /// base64 envelope Tauri uses for key files. There is no runtime override.
@@ -66,8 +67,22 @@ struct AttemptRecord {
     unix_seconds: u64,
 }
 
-fn attempt_path() -> std::path::PathBuf {
-    endpoint::state_dir().join("update").join("attempt.json")
+/// The staging folder, `$INSTDIR\update`: the installer, the Update Cover
+/// executable, the attempt record and the `client-up` marker live here.
+///
+/// It inherits the install directory's ACL, which under Program Files lets
+/// only SYSTEM, administrators and TrustedInstaller write. So a standard user
+/// can neither pre-plant the folder or a file in it nor touch what the Guard
+/// stages, and the installer the Guard runs is the bytes it verified. Anyone
+/// who can write here can already replace the Guard's own executable, so the
+/// folder adds no new way to run code as SYSTEM. The NSIS installer writes only
+/// its own files, so it leaves this folder alone while running from it.
+pub fn staging_dir() -> Result<PathBuf, String> {
+    Ok(relauncher::install_dir()?.join("update"))
+}
+
+fn attempt_path() -> Result<PathBuf, String> {
+    Ok(staging_dir()?.join("attempt.json"))
 }
 
 fn unix_seconds() -> u64 {
@@ -79,7 +94,7 @@ fn unix_seconds() -> u64 {
 /// The last attempt at `named_version`. A missing or unreadable record, or one
 /// for another version, reads as no record.
 fn attempt_for(named_version: &str) -> Option<AttemptRecord> {
-    let raw = fs::read_to_string(attempt_path()).ok()?;
+    let raw = fs::read_to_string(attempt_path().ok()?).ok()?;
     let record: AttemptRecord = serde_json::from_str(&raw).ok()?;
     (record.named_version == named_version).then_some(record)
 }
@@ -106,14 +121,30 @@ fn record_attempt(named_version: &str) -> Result<(), String> {
         unix_seconds: unix_seconds(),
     };
     let json = serde_json::to_string(&record).map_err(|error| error.to_string())?;
-    fs::write(attempt_path(), json).map_err(|error| format!("write attempt record: {error}"))
+    fs::write(attempt_path()?, json).map_err(|error| format!("write attempt record: {error}"))
 }
 
-/// Run one Client Update against the Admin at `admin_url`. `Ok` means the
-/// installer finished; in practice the service is replaced before this
-/// returns. Every `Err` leaves the Client running or, once it was stopped,
-/// lets the level-triggered relaunch bring it back.
-pub fn apply(admin_url: &str, named_version: &str) -> Result<(), String> {
+/// How one Client Update ended without an error.
+#[derive(Debug)]
+pub enum Outcome {
+    /// The installer finished; in practice the service is replaced first.
+    Installed,
+    /// The Admin stopped naming the version before the Client was stopped (a
+    /// coin or sign-in landed after the poll). Nothing was touched, nothing
+    /// was recorded, and no retry hold applies.
+    StoodDown,
+}
+
+/// Run one Client Update against the Admin at `admin_url`. `still_named` asks
+/// the Admin once more, after the Update Cover is up and before the Client is
+/// stopped, whether it still names `named_version`; `false` (including no
+/// answer) stands the update down. Every `Err` leaves the Client running or,
+/// once it was stopped, lets the level-triggered relaunch bring it back.
+pub fn apply(
+    admin_url: &str,
+    named_version: &str,
+    still_named: impl FnOnce() -> bool,
+) -> Result<Outcome, String> {
     let (host, port) =
         poll::parse_base_url(admin_url).ok_or_else(|| "unusable Admin URL".to_owned())?;
     info!(
@@ -134,20 +165,20 @@ pub fn apply(admin_url: &str, named_version: &str) -> Result<(), String> {
     verify(&installer, &signature)?;
     info!(target: "openpiso_client_guard::update", "Client Update: signature verified");
 
-    let dir = endpoint::state_dir().join("update");
+    let dir = staging_dir()?;
     fs::create_dir_all(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
     let installer_path = dir.join("openpiso-client-update-setup.exe");
     fs::write(&installer_path, &installer)
         .map_err(|error| format!("write {}: {error}", installer_path.display()))?;
 
-    // The cover runs from a copy outside the install directory so the
-    // installer can replace the Guard's own image underneath it.
+    // The cover runs from a copy of the Guard's image, not the image itself,
+    // so the installer can replace the Guard underneath it.
     let cover_path = dir.join("openpiso-update-cover.exe");
     let own_path = std::env::current_exe().map_err(|error| error.to_string())?;
     fs::copy(&own_path, &cover_path)
         .map_err(|error| format!("copy cover to {}: {error}", cover_path.display()))?;
     // Only a Client that connects after this point can end the cover.
-    let _ = fs::remove_file(update_cover::client_up_marker());
+    let _ = fs::remove_file(dir.join(update_cover::CLIENT_UP_MARKER));
     relauncher::launch_in_user_session(
         &cover_path,
         &format!("\"{}\" --update-cover", cover_path.display()),
@@ -155,13 +186,27 @@ pub fn apply(admin_url: &str, named_version: &str) -> Result<(), String> {
     info!(target: "openpiso_client_guard::update", "Client Update: Update Cover started");
     std::thread::sleep(COVER_PAINT_WAIT);
 
+    // A coin or sign-in may have landed since the poll that named this version.
+    if !still_named() {
+        info!(
+            target: "openpiso_client_guard::update",
+            named_version,
+            "Client Update: the Admin no longer names this version; standing down"
+        );
+        // The Client never stopped, so its lock is already up: close the cover.
+        if let Err(error) = fs::write(dir.join(update_cover::CLIENT_UP_MARKER), b"") {
+            warn!(target: "openpiso_client_guard::update", %error, "Client Update: could not signal the cover to close");
+        }
+        return Ok(Outcome::StoodDown);
+    }
+
     CLIENT_UPDATING.store(true, Ordering::SeqCst);
     let result = stop_client_and_install(&installer_path, named_version);
     CLIENT_UPDATING.store(false, Ordering::SeqCst);
     result
 }
 
-fn stop_client_and_install(installer_path: &Path, named_version: &str) -> Result<(), String> {
+fn stop_client_and_install(installer_path: &Path, named_version: &str) -> Result<Outcome, String> {
     // The `update` directory exists: `apply` created it for the installer.
     if let Err(error) = record_attempt(named_version) {
         warn!(target: "openpiso_client_guard::update", %error, "Client Update: could not record the attempt");
@@ -181,7 +226,7 @@ fn stop_client_and_install(installer_path: &Path, named_version: &str) -> Result
         return Err(format!("installer exited with {status}"));
     }
     info!(target: "openpiso_client_guard::update", "Client Update: installer finished");
-    Ok(())
+    Ok(Outcome::Installed)
 }
 
 /// End the Client process. `CLIENT_UPDATING` is already set, so the guard loop

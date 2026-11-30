@@ -49,6 +49,8 @@ const idle = {
   active_session: null,
   last_seen_at: "2026-11-16 06:59:55",
   clock_difference_ms: 120,
+  client_version: "0.12.13",
+  client_version_differs: false,
 } satisfies Partial<Pc>;
 
 function member(pcId: string, username: string, remaining: number): ActiveSession {
