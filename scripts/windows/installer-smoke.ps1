@@ -18,7 +18,10 @@
 # (OPENPISO_UPDATE_PUBKEY). After the Pending PC check, the leg approves the PC
 # (the Client reports its Admin endpoint to the Guard only after an accepted
 # heartbeat), the current Client installer from -InstallerDir is signed with
-# -UpdateKey and offered by the running Admin; the leg then watches the Guard replace itself and the Client,
+# -UpdateKey and offered by the running Admin. The leg first withdraws the
+# version (signature removed) once the Guard has downloaded it, and checks the
+# Guard stands down without touching the Client; it then restores the
+# signature and watches the Guard replace itself and the Client,
 # and keeps a timeline and the Guard's log lines in -OutDir as evidence. A
 # throwaway standard (non-admin) local user then tries, before and after the
 # update, every way to plant, replace or modify a file in the staging folder
@@ -324,6 +327,41 @@ try {
         Copy-Item -Path $clientInstaller.FullName -Destination $payloadInstaller -Force
         & bun --cwd (Join-Path $repoRoot "apps/client") tauri signer sign -f (Resolve-Path $UpdateKey) -p $UpdateKeyPassword $payloadInstaller
         Add-Check "update_payload_signed" ($LASTEXITCODE -eq 0 -and (Test-Path "$payloadInstaller.sig")) "$payloadInstaller.sig"
+        # The approved PC has no time, so its Client powers this machine off
+        # once the Admin's shutdown grace (300 s by default) runs out. Both
+        # halves of the leg share one deadline well before that; the finally
+        # block then stops the Client.
+        $deadline = (Get-Date).AddMinutes(3)
+
+        # Named, then withdrawn before the Client is stopped (#68). Once the
+        # Guard has both files it starts the Update Cover and asks the Admin
+        # once more; taking the signature away in that window makes the Admin
+        # name nothing. The Guard must stand down: the same Client keeps
+        # running, the cover closes, and no attempt is recorded. No hold
+        # starts either: the upgrade below runs on a later poll, not 10 minutes on.
+        $signaturePath = "$payloadInstaller.sig"
+        $attemptRecord = Join-Path $stagingDir "attempt.json"
+        $clientPidsBefore = @(Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue | ForEach-Object { $_.Id } | Sort-Object)
+        $downloaded = $false
+        while (-not $downloaded -and (Get-Date) -lt $deadline) {
+            $downloaded = [bool](Get-GuardLogLines | Select-Object -Skip $logBefore | Where-Object { $_ -match "downloaded installer and signature" })
+            if (-not $downloaded) { Start-Sleep -Milliseconds 100 }
+        }
+        Move-Item -Path $signaturePath -Destination "$signaturePath.withdrawn" -Force
+        Add-Check "standdown_payload_downloaded" $downloaded "Guard log has 'downloaded installer and signature'; signature then withdrawn"
+        $stoodDown = Wait-Until {
+            @(Get-GuardLogLines | Select-Object -Skip $logBefore | Where-Object { $_ -match "standing down" }).Count -ge 1
+        } 30 1
+        $coverClosed = Wait-Until { -not (Get-Process -Name "openpiso-update-cover" -ErrorAction SilentlyContinue) } 10 1
+        $standDownLines = @(Get-GuardLogLines | Select-Object -Skip $logBefore)
+        $clientPidsAfter = @(Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue | ForEach-Object { $_.Id } | Sort-Object)
+        $updateEvidence.standdown_client_pids = "$($clientPidsBefore -join ',') -> $($clientPidsAfter -join ',')"
+        Add-Check "standdown_logged" ([bool]$stoodDown) "Guard log has 'standing down' within 30 s of the withdrawal"
+        Add-Check "standdown_client_never_stopped" (-not ($standDownLines | Where-Object { $_ -match "stopping the Client|running the installer" })) "no 'stopping the Client' or 'running the installer' in the Guard log"
+        Add-Check "standdown_same_client" ($clientPidsBefore.Count -ge 1 -and "$clientPidsBefore" -eq "$clientPidsAfter") "openpiso-client pids $($updateEvidence.standdown_client_pids)"
+        Add-Check "standdown_cover_closed" ([bool]$coverClosed) "no openpiso-update-cover process within 10 s of the stand-down"
+        Add-Check "standdown_no_attempt_record" (-not (Test-Path $attemptRecord)) "$attemptRecord absent"
+        Move-Item -Path "$signaturePath.withdrawn" -Destination $signaturePath -Force
         $triggeredAt = Get-Date
 
         # Sample until the Guard binary has changed, the Guard and Client are
@@ -335,10 +373,6 @@ try {
         $installerPaths = @{}
         $coverPaths = @{}
         $finished = $false
-        # The approved PC has no time, so its Client powers this machine off
-        # once the Admin's shutdown grace (300 s by default) runs out. Give up
-        # well before that; the finally block then stops the Client.
-        $deadline = $triggeredAt.AddMinutes(3)
         while ((Get-Date) -lt $deadline) {
             $guardStatus = "$((Get-Service -Name $guardService -ErrorAction SilentlyContinue).Status)"
             $coverProcs = @(Get-Process -Name "openpiso-update-cover" -ErrorAction SilentlyContinue)
