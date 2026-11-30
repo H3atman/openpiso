@@ -13,6 +13,11 @@
 //! write there (`client_update::staging_dir`). The cover runs from that folder
 //! and looks for the marker beside its own executable. It closes shortly after
 //! seeing it, or after `HARD_LIMIT`.
+//!
+//! If it cannot create its window it exits at once with code 1. The Guard,
+//! which cannot see the customer's desktop from session 0, takes a cover
+//! process still alive after its paint wait as proof the window is up, and
+//! leaves the Client running otherwise.
 
 /// Written by the Guard when a verified Client connects; read by the cover.
 pub const CLIENT_UP_MARKER: &str = "client-up";
@@ -260,7 +265,7 @@ mod win {
                 h_icon_sm: 0,
             };
             if RegisterClassExW(&class) == 0 {
-                return;
+                std::process::exit(1);
             }
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -277,7 +282,7 @@ mod win {
                 std::ptr::null_mut(),
             );
             if hwnd == 0 {
-                return;
+                std::process::exit(1);
             }
             SetTimer(hwnd, TIMER_ID, TIMER_MS, std::ptr::null());
 

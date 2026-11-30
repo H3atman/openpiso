@@ -23,7 +23,8 @@
 # Guard stands down without touching the Client. Then a forced abort: with the
 # Guard's image held open the installer must abort, and the Guard must stay up
 # and bring the Client back. It then restores the signature and watches the
-# Guard replace itself and the Client,
+# Guard replace itself and the Client, with the Update Cover in every timeline
+# sample from the Client's exit to its return,
 # and keeps a timeline and the Guard's log lines in -OutDir as evidence. A
 # throwaway standard (non-admin) local user then tries, before and after the
 # update, every way to plant, replace or modify a file in the staging folder
@@ -33,7 +34,8 @@
 # made in this run, the installer cut in half with its genuine signature, and a
 # signature file over the Guard's size limit. Each must be rejected with its
 # reason logged, the Client must keep its process and the Update Cover must
-# never appear; after the first, the Guard must hold instead of retrying.
+# never appear, and the failure must count as one attempt in attempt.json;
+# after the first, the Guard must hold instead of retrying.
 #
 # Locked downgrade leg (#69), when -NewerClientDir is also given: a NEWER
 # Client is installed by hand over the updated one, and its Guard downgrades it
@@ -248,9 +250,13 @@ function Restart-GuardAndClient([string]$Tag) {
 # Offers one bad payload to a fresh Guard and Client and watches the Guard
 # reject it. The Client must keep the process it had, the Update Cover must
 # never appear, and the failure must be logged with a reason matching $Reason.
-# With $CheckHold the payload stays offered for 25 s (more than two polls)
-# after the failure, and the Guard must not download it again.
+# The failure must count as one attempt in the Guard's durable record, which
+# is then removed so the next leg starts from none. With $CheckHold the
+# payload stays offered for 25 s (more than two polls) after the failure, and
+# the Guard must not download it again.
 function Test-BadPayload([string]$Name, [string]$Installer, [string]$Signature, [string]$Reason, [bool]$CheckHold) {
+    $attemptRecord = Join-Path $stagingDir "attempt.json"
+    Remove-Item -Path $attemptRecord -Force -ErrorAction SilentlyContinue
     Restart-GuardAndClient $Name
     $clientIds = @(Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue | ForEach-Object Id | Sort-Object)
     $logStart = @(Get-GuardLogLines).Count
@@ -276,6 +282,8 @@ function Test-BadPayload([string]$Name, [string]$Installer, [string]$Signature, 
     $clientIdsAfter = @(Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue | ForEach-Object Id | Sort-Object)
     Set-Content -Path (Join-Path $OutDir "$Name-guard-log.txt") -Value $lines -Encoding UTF8
     $downloads = @($lines | Where-Object { $_ -match "Admin names a different version; downloading" }).Count
+    $record = Get-Content -Path $attemptRecord -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+    Remove-Item -Path $attemptRecord -Force -ErrorAction SilentlyContinue
     $script:updateReport.bad_payloads[$Name] = [ordered]@{
         client_ids_before = $clientIds
         client_ids_seen = @($seenIds.Keys | Sort-Object)
@@ -284,11 +292,13 @@ function Test-BadPayload([string]$Name, [string]$Installer, [string]$Signature, 
         downloads = $downloads
         seconds_to_reject = if ($failedAt) { [math]::Round(($failedAt - $offeredAt).TotalSeconds, 1) } else { $null }
         failure = $failure
+        attempt_record = $record
     }
 
     Add-Check "${Name}_rejected" ([bool]$failure -and $failure -match $Reason) "Guard log has 'Client Update failed' matching '$Reason' within 90 s: $failure"
     Add-Check "${Name}_client_kept_its_process" ($clientIds.Count -eq 1 -and $seenIds.Count -eq 1 -and $seenIds.ContainsKey($clientIds[0]) -and "$clientIdsAfter" -eq "$clientIds") "Client process ids before $clientIds, seen $($seenIds.Keys -join ','), after $clientIdsAfter"
     Add-Check "${Name}_no_update_cover" (-not $coverSeen) "no openpiso-update-cover process sampled"
+    Add-Check "${Name}_attempt_counted" ($null -ne $record -and $record.attempts -eq 1) "attempt.json after the failure: $($record | ConvertTo-Json -Compress)"
     $touched = @($lines | Where-Object { $_ -match "signature verified|Update Cover started|stopping the Client|running the installer|Client exit accepted|Tamper Kill detected" })
     Add-Check "${Name}_client_never_touched" ($touched.Count -eq 0) "Guard log lines past the check: $($touched.Count)"
     if ($CheckHold) {
@@ -616,6 +626,23 @@ try {
         }
         New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
         $timeline | Export-Csv -Path (Join-Path $OutDir "client-update-timeline.csv") -NoTypeInformation
+        # The cover is continuous: every sample from the first with the Client
+        # gone up to the next with it back shows the cover.
+        $goneAt = $null
+        $backAt = $null
+        for ($i = 0; $i -lt $timeline.Count; $i++) {
+            if ($null -eq $goneAt) {
+                if (-not $timeline[$i].client) { $goneAt = $i }
+            } elseif ($timeline[$i].client) {
+                $backAt = $i
+                break
+            }
+        }
+        $uncovered = @()
+        if ($null -ne $goneAt -and $null -ne $backAt) {
+            $uncovered = @($timeline[$goneAt..($backAt - 1)] | Where-Object { -not $_.cover } | ForEach-Object { $_.seconds })
+        }
+        $updateEvidence.uncovered_seconds = $uncovered
         $guardLog = @(Get-GuardLogLines)
         $newLog = @($guardLog | Select-Object -Skip $logBefore)
         $updateLines = @($newLog | Where-Object { $_ -match "Client Update|Client Guard starting|Client liveness|Client exit accepted|Tamper Kill" })
@@ -641,6 +668,7 @@ try {
         $updateEvidence.staging_acl_after = (Get-Acl -Path $stagingDir).Sddl
 
         Add-Check "update_cover_seen" $coverSeen "openpiso-update-cover process observed"
+        Add-Check "update_cover_continuous" ($null -ne $goneAt -and $null -ne $backAt -and $uncovered.Count -eq 0) "Client gone at sample $goneAt, back at sample $backAt; samples without the cover in between at seconds: $($uncovered -join ', ')"
         if ($guardDownSeen) {
             Add-Check "update_cover_survived_guard_stop" $coverWithGuardDown "cover running in a sample where the Guard service was not Running"
         }

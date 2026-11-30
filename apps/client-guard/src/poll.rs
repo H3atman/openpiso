@@ -131,7 +131,12 @@ pub fn parse_response(raw: &str) -> Option<GuardState> {
     if !status.contains(" 200") {
         return None;
     }
-    serde_json::from_str(body.trim()).ok()
+    let mut state: GuardState = serde_json::from_str(body.trim()).ok()?;
+    // A malformed named version names nothing; the rest of the order stands.
+    state.client_version = state
+        .client_version
+        .filter(|version| openpiso_core::guard::is_valid_client_version(version));
+    Some(state)
 }
 
 /// Perform one poll, optionally carrying a bounded batch of Forwarded
@@ -257,6 +262,30 @@ mod tests {
                 nonce: None,
                 client_version: None,
             })
+        );
+    }
+
+    #[test]
+    fn an_empty_or_malformed_named_version_names_nothing() {
+        for named in ["", "1.2.3 ", "../evil", "1.2.3\\n", &"9".repeat(65)] {
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\n\r\n{}",
+                serde_json::json!({ "power_off": true, "nonce": "n", "client_version": named })
+            );
+            assert_eq!(
+                parse_response(&raw),
+                Some(GuardState {
+                    power_off: true,
+                    nonce: Some("n".to_owned()),
+                    client_version: None,
+                }),
+                "{named:?}"
+            );
+        }
+        let raw = "HTTP/1.1 200 OK\r\n\r\n{\"client_version\":\"0.12.13-rc.1+b7\"}";
+        assert_eq!(
+            parse_response(raw).and_then(|state| state.client_version),
+            Some("0.12.13-rc.1+b7".to_owned())
         );
     }
 

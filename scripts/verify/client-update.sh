@@ -31,9 +31,13 @@ poll() {
 expect() { # expect <label> <got> <want>
   if [[ $2 == "$3" ]]; then echo "ok   $1: $2"; else echo "FAIL $1: got '$2', want '$3'" >&2; failures=$((failures + 1)); fi
 }
-# fetch <name> <path>: GET a payload file; records status and body.
+# fetch <name> <path>: GET a payload file; records status, headers and body.
 fetch() {
-  curl -sS -o "$out/$1.bin" -w '%{http_code}' "$api$2" >"$out/$1.status" || true
+  curl -sS -D "$out/$1.headers" -o "$out/$1.bin" -w '%{http_code}' "$api$2" >"$out/$1.status" || true
+}
+# content_length <name>: the Content-Length a fetch answered with, or "absent".
+content_length() {
+  grep -i '^content-length:' "$out/$1.headers" | tr -d '\r' | awk '{print $2}' | grep . || echo absent
 }
 fake_installer() { bun "$here/fake-client-installer.ts" "$1" "$installer"; }
 # register <n> <mac>: heartbeat as a Client (an unknown MAC answers 404 and
@@ -64,6 +68,8 @@ expect_status "installer, no payload" "$out/installer-none.status" 404
 
 echo "== payload of the Admin's own version"
 fake_installer "$version"
+# Past one read chunk, so a streamed body is exercised end to end.
+head -c 3145728 /dev/urandom >>"$installer"
 head -c 404 /dev/urandom >"$signature"
 expect "idle PC, own version" "$(poll poll-own $mac1)" "$version"
 expect "second idle PC, own version" "$(poll poll-own-2 $mac2)" "$version"
@@ -72,6 +78,8 @@ fetch signature /api/client-update/installer.sig
 expect_status "installer served" "$out/installer.status" 200
 expect_status "signature served" "$out/signature.status" 200
 expect "installer bytes unchanged" "$(sha256sum <"$out/installer.bin")" "$(sha256sum <"$installer")"
+# The Guard refuses a body without an exact Content-Length (no chunked replies).
+expect "installer Content-Length" "$(content_length installer)" "$(stat -c %s "$installer")"
 expect "signature bytes unchanged" "$(sha256sum <"$out/signature.bin")" "$(sha256sum <"$signature")"
 
 echo "== payload of another version"

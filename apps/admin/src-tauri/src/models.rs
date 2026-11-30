@@ -335,26 +335,35 @@ pub struct PcRegisterInput {
 
 impl From<PcRow> for Pc {
     fn from(value: PcRow) -> Self {
-        let client_version_differs = value
-            .6
+        let (
+            id,
+            name,
+            status,
+            remaining_seconds,
+            last_seen_at,
+            clock_difference_ms,
+            client_version,
+            client_update_failed_version,
+        ) = value;
+        let client_version_differs = client_version
             .as_deref()
             .is_some_and(|version| version != env!("CARGO_PKG_VERSION"));
-        let client_update_failed =
-            client_version_differs && value.7.as_deref() == Some(env!("CARGO_PKG_VERSION"));
+        let client_update_failed = client_version_differs
+            && client_update_failed_version.as_deref() == Some(env!("CARGO_PKG_VERSION"));
         Self {
-            id: value.0,
-            name: value.1,
-            status: value.2,
-            remaining_seconds: value.3,
-            guest_remaining_seconds: value.3,
+            id,
+            name,
+            status,
+            remaining_seconds,
+            guest_remaining_seconds: remaining_seconds,
             timer_mode: TimerMode::Guest,
             active_session: None,
             shop_status: None,
             power_state: PowerState::Active,
             shutdown_grace_seconds: crate::db::DEFAULT_SHUTDOWN_GRACE_SECONDS,
-            last_seen_at: value.4,
-            clock_difference_ms: value.5,
-            client_version: value.6,
+            last_seen_at,
+            clock_difference_ms,
+            client_version,
             client_version_differs,
             client_update_failed,
         }

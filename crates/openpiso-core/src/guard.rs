@@ -46,13 +46,25 @@ pub enum GuardMessage {
     ClientVersion(String),
 }
 
+/// Longest Client version accepted; real ones are a few bytes.
+const MAX_CLIENT_VERSION_BYTES: usize = 64;
+
+/// Whether `version` is a plausible Client version: non-empty, short, and only
+/// ASCII letters, digits, `.`, `-` and `+`. Used for the version the Client
+/// reports over the pipe and the one the Admin names in the Guard Poll.
+pub fn is_valid_client_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= MAX_CLIENT_VERSION_BYTES
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
 impl GuardMessage {
     const CLEAN_EXIT_TAG: u8 = 0x01;
     const OS_SHUTDOWN_TAG: u8 = 0x02;
     const ADMIN_ENDPOINT_TAG: u8 = 0x03;
     const CLIENT_VERSION_TAG: u8 = 0x04;
-    /// Longest Client version accepted; real ones are a few bytes.
-    const MAX_CLIENT_VERSION_BYTES: usize = 64;
     /// Separates the two text fields of an endpoint message. Neither a URL
     /// nor a MAC may contain it, so the split is unambiguous.
     const FIELD_SEPARATOR: u8 = b'\n';
@@ -106,17 +118,8 @@ impl GuardMessage {
                 })
             }
             [Self::CLIENT_VERSION_TAG, version @ ..] => {
-                if version.is_empty()
-                    || version.len() > Self::MAX_CLIENT_VERSION_BYTES
-                    || !version
-                        .iter()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-                {
-                    return None;
-                }
-                Some(Self::ClientVersion(
-                    String::from_utf8(version.to_vec()).ok()?,
-                ))
+                let version = std::str::from_utf8(version).ok()?;
+                is_valid_client_version(version).then(|| Self::ClientVersion(version.to_owned()))
             }
             _ => None,
         }

@@ -203,6 +203,7 @@ pub fn clear_attempt() {
     }
 }
 
+/// Count one attempt at `named_version` in this boot's durable record.
 fn record_attempt(named_version: &str) -> Result<(), String> {
     let attempts = attempt_for(named_version)
         .filter(same_boot)
@@ -214,6 +215,9 @@ fn record_attempt(named_version: &str) -> Result<(), String> {
         boot_unix_seconds: boot_unix_seconds(),
     };
     let json = serde_json::to_string(&record).map_err(|error| error.to_string())?;
+    // A download can fail before `apply` creates the folder.
+    let dir = staging_dir()?;
+    fs::create_dir_all(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
     fs::write(attempt_path()?, json).map_err(|error| format!("write attempt record: {error}"))
 }
 
@@ -233,11 +237,63 @@ pub enum Outcome {
 /// stopped, whether it still names `named_version`; `false` (including no
 /// answer) stands the update down. Every `Err` leaves the Client running or,
 /// once it was stopped, lets the level-triggered relaunch bring it back.
+///
+/// Every `Err` counts as an attempt in the durable record, so a payload that
+/// never downloads or verifies stops after `MAX_ATTEMPTS_PER_BOOT`. A stand-down
+/// does not count. The Client is never stopped unless the attempt is on disk.
 pub fn apply(
     admin_url: &str,
     named_version: &str,
     still_named: impl FnOnce() -> bool,
 ) -> Result<Outcome, String> {
+    let installer_path = match stage_and_cover(admin_url, named_version) {
+        Ok(path) => path,
+        Err(error) => {
+            return Err(match record_attempt(named_version) {
+                Ok(()) => error,
+                Err(record_error) => format!("{error}; also {record_error}"),
+            });
+        }
+    };
+
+    // A coin or sign-in may have landed since the poll that named this version.
+    if !still_named() {
+        info!(
+            target: "openpiso_client_guard::update",
+            named_version,
+            "Client Update: the Admin no longer names this version; standing down"
+        );
+        // The Client never stopped, so its lock is already up.
+        close_cover();
+        return Ok(Outcome::StoodDown);
+    }
+
+    // An attempt that cannot be counted could repeat without limit.
+    if let Err(error) = record_attempt(named_version) {
+        close_cover();
+        return Err(format!("{error}; standing down before stopping the Client"));
+    }
+
+    CLIENT_UPDATING.store(true, Ordering::SeqCst);
+    let result = stop_client_and_install(&installer_path);
+    CLIENT_UPDATING.store(false, Ordering::SeqCst);
+    result
+}
+
+/// Close the Update Cover early: the Client was never stopped.
+fn close_cover() {
+    let written = staging_dir().and_then(|dir| {
+        fs::write(dir.join(update_cover::CLIENT_UP_MARKER), b"").map_err(|error| error.to_string())
+    });
+    if let Err(error) = written {
+        warn!(target: "openpiso_client_guard::update", %error, "Client Update: could not signal the cover to close");
+    }
+}
+
+/// Download, verify and stage the installer, then raise the Update Cover and
+/// confirm it is still up after it had time to paint. Returns the staged
+/// installer. Nothing here touches the Client.
+fn stage_and_cover(admin_url: &str, named_version: &str) -> Result<PathBuf, String> {
     let (host, port) =
         poll::parse_base_url(admin_url).ok_or_else(|| "unusable Admin URL".to_owned())?;
     info!(
@@ -270,40 +326,39 @@ pub fn apply(
     let own_path = std::env::current_exe().map_err(|error| error.to_string())?;
     fs::copy(&own_path, &cover_path)
         .map_err(|error| format!("copy cover to {}: {error}", cover_path.display()))?;
-    // Only a Client that connects after this point can end the cover.
-    let _ = fs::remove_file(dir.join(update_cover::CLIENT_UP_MARKER));
-    relauncher::launch_in_user_session(
+    // Only a Client that connects after this point can end the cover. A
+    // marker left behind would close the new cover at once.
+    let marker = dir.join(update_cover::CLIENT_UP_MARKER);
+    match fs::remove_file(&marker) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("remove {}: {error}", marker.display())),
+    }
+    let cover = relauncher::launch_in_user_session(
         &cover_path,
         &format!("\"{}\" --update-cover", cover_path.display()),
     )?;
     info!(target: "openpiso_client_guard::update", "Client Update: Update Cover started");
     std::thread::sleep(COVER_PAINT_WAIT);
 
-    // A coin or sign-in may have landed since the poll that named this version.
-    if !still_named() {
-        info!(
-            target: "openpiso_client_guard::update",
-            named_version,
-            "Client Update: the Admin no longer names this version; standing down"
-        );
-        // The Client never stopped, so its lock is already up: close the cover.
-        if let Err(error) = fs::write(dir.join(update_cover::CLIENT_UP_MARKER), b"") {
-            warn!(target: "openpiso_client_guard::update", %error, "Client Update: could not signal the cover to close");
+    // The cover exits at once if it cannot create its window, and otherwise
+    // stays until the new Client is up. So a cover still alive after the wait
+    // is one whose window exists; anything else leaves the Client alone.
+    match cover.is_running() {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err("the Update Cover is not up; the Client is left running".to_owned());
         }
-        return Ok(Outcome::StoodDown);
+        Err(error) => {
+            close_cover();
+            return Err(format!("could not check the Update Cover: {error}"));
+        }
     }
-
-    CLIENT_UPDATING.store(true, Ordering::SeqCst);
-    let result = stop_client_and_install(&installer_path, named_version);
-    CLIENT_UPDATING.store(false, Ordering::SeqCst);
-    result
+    info!(target: "openpiso_client_guard::update", "Client Update: Update Cover is up");
+    Ok(installer_path)
 }
 
-fn stop_client_and_install(installer_path: &Path, named_version: &str) -> Result<Outcome, String> {
-    // The `update` directory exists: `apply` created it for the installer.
-    if let Err(error) = record_attempt(named_version) {
-        warn!(target: "openpiso_client_guard::update", %error, "Client Update: could not record the attempt");
-    }
+fn stop_client_and_install(installer_path: &Path) -> Result<Outcome, String> {
     info!(target: "openpiso_client_guard::update", "Client Update: stopping the Client");
     stop_client();
     wait_for_client_exit();

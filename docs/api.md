@@ -1344,9 +1344,11 @@ the PC has no session of any kind (no guest time, no signed-in account), the
 Admin carries a signature file, and the `ProductVersion` read from the version
 resource of the Client installer it carries equals the Admin's own version.
 A missing, incomplete or unreadable payload, or one of another version, names
-nothing. The installer and its signature are served byte for byte on
-`GET /api/client-update/installer` and `GET /api/client-update/installer.sig`
-(`404` when absent).
+nothing. The Guard ignores a named version that is empty, longer than 64
+bytes, or has characters other than ASCII letters, digits, `.`, `-` and `+`.
+The installer and its signature are served byte for byte, streamed with an
+exact `Content-Length` (never chunked), on `GET /api/client-update/installer`
+and `GET /api/client-update/installer.sig` (`404` when absent).
 
 The endpoint resolves the PC read-only by MAC. Unlike the heartbeat it can
 never create, bind, or rebind a `pcs` row, and it writes no session, money,

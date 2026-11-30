@@ -409,22 +409,20 @@ fn spawn_poll_thread(shared: Arc<GuardShared>) {
             // Success is the Client reporting the named version, never the
             // installer's exit code: reaching it clears the record.
             let client_version = shared.client_version();
-            if let Some(version) = state
+            let named_version = state
                 .client_version
                 .as_deref()
+                .filter(|_| shared.endpoint_reported());
+            if let Some(version) = named_version
                 .filter(|version| !client_update::is_needed(version, client_version.as_deref()))
-                .filter(|_| shared.endpoint_reported())
             {
                 if client_update::attempt_recorded(version) {
                     client_update::clear_attempt();
                 }
                 shared.set_client_update_failed(None);
             }
-            if let Some(version) = state
-                .client_version
-                .as_deref()
+            if let Some(version) = named_version
                 .filter(|version| client_update::is_needed(version, client_version.as_deref()))
-                .filter(|_| shared.endpoint_reported())
                 .inspect(|version| {
                     if !client_update::attempt_recorded(version) {
                         return;

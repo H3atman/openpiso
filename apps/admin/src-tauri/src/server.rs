@@ -5,7 +5,11 @@ use axum::{
         rejection::{JsonRejection, PathRejection},
         ConnectInfo, FromRef, FromRequestParts, Path, State,
     },
-    http::{header::CONTENT_TYPE, request::Parts, HeaderMap, StatusCode},
+    http::{
+        header::{CONTENT_LENGTH, CONTENT_TYPE},
+        request::Parts,
+        HeaderMap, StatusCode,
+    },
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -1161,14 +1165,36 @@ async fn client_update_signature() -> Response {
     serve_client_payload(client_update::SIGNATURE_FILE).await
 }
 
+/// Stream one payload file in chunks, so PCs booting together do not each
+/// hold a copy of the installer in memory. The Guard needs an exact
+/// `Content-Length`, so it is sent from the file's size, never chunked.
 async fn serve_client_payload(name: &'static str) -> Response {
+    use tokio::io::AsyncReadExt;
+    const CHUNK_BYTES: usize = 64 * 1024;
+
     let Some(path) = client_update::payload_file(name) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match tokio::task::spawn_blocking(move || std::fs::read(path)).await {
-        Ok(Ok(bytes)) => ([(CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
-        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+    let Ok(file) = tokio::fs::File::open(path).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Ok(metadata) = file.metadata().await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let chunks = stream::try_unfold(file, |mut file| async move {
+        let mut chunk = vec![0; CHUNK_BYTES];
+        let read = file.read(&mut chunk).await?;
+        chunk.truncate(read);
+        Ok::<_, std::io::Error>((read > 0).then(|| (axum::body::Bytes::from(chunk), file)))
+    });
+    (
+        [
+            (CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (CONTENT_LENGTH, metadata.len().to_string()),
+        ],
+        axum::body::Body::from_stream(chunks),
+    )
+        .into_response()
 }
 
 #[expect(

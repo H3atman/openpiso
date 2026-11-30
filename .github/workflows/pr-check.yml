@@ -74,12 +74,16 @@ jobs:
       # Client Update (ADR-0094): the Guard verifies the Client installer
       # against a public key compiled into it. This job has no release private
       # key, so it makes a throwaway pair and compiles the public half into
-      # both Clients' Guards (build.rs reads OPENPISO_UPDATE_PUBKEY).
+      # both Clients' Guards (build.rs reads OPENPISO_UPDATE_PUBKEY). Its
+      # password is random per run, masked, and passed on via GITHUB_ENV.
       - name: Create a throwaway Client Update key
         shell: pwsh
         run: |
           $key = Join-Path $env:RUNNER_TEMP "update-smoke.key"
-          bun --cwd apps/client tauri signer generate --ci -w $key -p smoke-password
+          $password = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(24))
+          Write-Output "::add-mask::$password"
+          Add-Content -Path $env:GITHUB_ENV -Value "UPDATE_SMOKE_KEY_PASSWORD=$password"
+          bun --cwd apps/client tauri signer generate --ci -w $key -p $password
           if ($LASTEXITCODE -ne 0) { throw "signer generate failed" }
           $pub = (Get-Content "$key.pub" -Raw).Trim()
           Add-Content -Path $env:GITHUB_ENV -Value "OPENPISO_UPDATE_PUBKEY=$pub"
@@ -108,7 +112,7 @@ jobs:
 
       - name: Smoke-test installers on this runner
         shell: pwsh
-        run: ./scripts/windows/installer-smoke.ps1 -InstallerDir dist/installers -OutDir smoke-out -UpdateKey $env:UPDATE_SMOKE_KEY -UpdateKeyPassword smoke-password -OlderClientDir dist/installers-older/client -NewerClientDir dist/installers-newer/client
+        run: ./scripts/windows/installer-smoke.ps1 -InstallerDir dist/installers -OutDir smoke-out -UpdateKey $env:UPDATE_SMOKE_KEY -UpdateKeyPassword $env:UPDATE_SMOKE_KEY_PASSWORD -OlderClientDir dist/installers-older/client -NewerClientDir dist/installers-newer/client
 
       - uses: actions/upload-artifact@v4
         if: always()
