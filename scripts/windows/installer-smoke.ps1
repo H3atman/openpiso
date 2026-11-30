@@ -389,22 +389,6 @@ try {
         } 120 2
         Add-Check "update_endpoint_reported" ([bool]$endpointReported) "Guard log has 'Client reported its Admin endpoint' within 120 s"
 
-        # PC Monitoring and Client Recovery Escalation at their strictest (the
-        # 30 s minimum delay), so an update that looks like a lost Client is
-        # caught (#74). The PIN stays in memory only.
-        try {
-            $monitoringBody = @{ enabled = $true; current_pin = $pin } | ConvertTo-Json -Compress
-            $null = Invoke-RestMethod -Method Put -Uri "$webAdmin/pc-monitoring/enabled" -Body $monitoringBody -ContentType "application/json" `
-                -Headers $approveHeaders -WebSession $web -UseBasicParsing -TimeoutSec 10
-            $escalationBody = @{ enabled = $true; delay_secs = 30; current_pin = $pin } | ConvertTo-Json -Compress
-            $escalation = Invoke-RestMethod -Method Put -Uri "$webAdmin/pc-monitoring/escalation" -Body $escalationBody -ContentType "application/json" `
-                -Headers $approveHeaders -WebSession $web -UseBasicParsing -TimeoutSec 10
-            Add-Check "update_monitoring_armed" ($escalation.enabled -eq $true -and $escalation.delay_secs -eq 30) "PC Monitoring on; escalation enabled = $($escalation.enabled), delay $($escalation.delay_secs) s"
-        } catch {
-            if ($failed) { throw }
-            Add-Check "update_monitoring_armed" $false "PUT /web-admin/pc-monitoring/{enabled,escalation}: $($_.Exception.Message)"
-        }
-
         # A throwaway standard user (Users group only). The password stays in
         # memory and the account is deleted in `finally`.
         $alphabet = [char[]]((48..57) + (65..90) + (97..122))
@@ -464,6 +448,23 @@ try {
         # attempts' hold is gone and the zero-time shutdown grace starts over.
         Restart-GuardAndClient "update"
         $logBefore = @(Get-GuardLogLines).Count
+
+        # PC Monitoring and Client Recovery Escalation at their strictest (the
+        # 30 s minimum delay), so an update that looks like a lost Client is
+        # caught (#74). Turned on only now, so the bad-payload restarts above
+        # are not counted. The PIN stays in memory only.
+        try {
+            $monitoringBody = @{ enabled = $true; current_pin = $pin } | ConvertTo-Json -Compress
+            $null = Invoke-RestMethod -Method Put -Uri "$webAdmin/pc-monitoring/enabled" -Body $monitoringBody -ContentType "application/json" `
+                -Headers $approveHeaders -WebSession $web -UseBasicParsing -TimeoutSec 10
+            $escalationBody = @{ enabled = $true; delay_secs = 30; current_pin = $pin } | ConvertTo-Json -Compress
+            $escalation = Invoke-RestMethod -Method Put -Uri "$webAdmin/pc-monitoring/escalation" -Body $escalationBody -ContentType "application/json" `
+                -Headers $approveHeaders -WebSession $web -UseBasicParsing -TimeoutSec 10
+            Add-Check "update_monitoring_armed" ($escalation.enabled -eq $true -and $escalation.delay_secs -eq 30) "PC Monitoring on; escalation enabled = $($escalation.enabled), delay $($escalation.delay_secs) s"
+        } catch {
+            if ($failed) { throw }
+            Add-Check "update_monitoring_armed" $false "PUT /web-admin/pc-monitoring/{enabled,escalation}: $($_.Exception.Message)"
+        }
 
         # The Admin serves the current Client, signed with the throwaway key.
         $payloadInstaller = Join-Path $payloadDir "client-setup.exe"
