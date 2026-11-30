@@ -95,13 +95,28 @@ Offline, Client needs update, or No picture.
 
 ## Unverified
 
-Nothing here has run on a Windows PC. Exclusive-fullscreen games and
-copy-protected video may capture as black, and the mouse pointer may be absent
-from frames unless the Client draws it. Rates, sizes, and the 512 KB cap are
+Nothing here has run on a real shop PC. Exclusive-fullscreen games and
+copy-protected video may capture as black. Rates, sizes, and the 512 KB cap are
 estimates: a stand-in encoder on a Linux desktop put the enlarged tier near a
 fifth of one CPU core, almost all of it shrinking the image, and a worst-case
-1280x720 frame just under the cap. The first build is a thin end-to-end slice
-on a real PC; measurements that disprove these numbers amend this ADR.
+1280x720 frame just under the cap. Measurements that disprove these numbers
+amend this ADR.
+
+A Windows 10 Pro VM (#62: QXL display at 1024x768, 2 vCPUs, no GPU, the Client
+as a standard user) settled these for a plain desktop:
+
+- The Fullscreen Lock, the desktop, and the Client as the user's Winlogon
+  `Shell` all capture as pictures.
+- The mouse pointer is absent from frames: Desktop Duplication leaves it out,
+  so the Client would have to draw it.
+- An elevated prompt on the secure desktop cannot be captured: duplication
+  fails with "Access is denied" until the prompt closes, and the tile shows No
+  picture. Capture resumes within a frame of the prompt closing. The first frame
+  after duplication opens is sometimes all black.
+- A grid frame (341x256 from 1024x768) is about 8.5 KB, and 4.8 KB for the
+  mostly black shell. Grid capture cost the Client under 1% of one core. The
+  enlarged tier is unbuilt; the same screens encoded whole come to about 40 to
+  50 KB, far under the cap.
 
 ## Rejected alternatives
 
