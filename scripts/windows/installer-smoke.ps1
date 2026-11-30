@@ -26,6 +26,16 @@
 # throwaway standard (non-admin) local user then tries, before and after the
 # update, every way to plant, replace or modify a file in the staging folder
 # the Guard runs the installer from; each attempt must be denied.
+#
+# Locked downgrade leg (#69), when -NewerClientDir is also given: a NEWER
+# Client is installed by hand over the updated one, and its Guard downgrades it
+# to the Admin's version while this script holds openpiso-client.exe open
+# without write sharing. The silent installer skips that file and exits 0, so
+# the new Guard must log that the Client is still not on the named version,
+# report the failure on its poll (the PC list marks it), and not retry inside
+# the hold. The script then ages the attempt record (it cannot wait out the
+# 10-minute hold inside the 300 s shutdown grace): at the attempt bound the
+# Guard gives up; below it the next poll repairs the Client and clears the record.
 
 param(
     [Parameter(Mandatory = $true)]
@@ -33,7 +43,8 @@ param(
     [string]$OutDir = "smoke-out",
     [string]$UpdateKey,
     [string]$UpdateKeyPassword,
-    [string]$OlderClientDir
+    [string]$OlderClientDir,
+    [string]$NewerClientDir
 )
 
 $ErrorActionPreference = "Stop"
@@ -48,6 +59,7 @@ $installDir = "$env:ProgramFiles\OpenPiso Client"
 $stagingDir = Join-Path $installDir "update"
 $smokeUser = "openpiso-smoke"
 $smokeUserCreated = $false
+$lockJob = $null
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 $updateLeg = [bool]($UpdateKey -and $OlderClientDir)
 $payloadRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
@@ -180,6 +192,17 @@ function Add-StandardUserChecks($Probe, [string]$Tag) {
 function Get-GuardLogLines {
     @(Get-ChildItem -Path $guardLogDir -Filter "client-guard.*.log" -File -ErrorAction SilentlyContinue |
         Sort-Object Name | ForEach-Object { Get-Content -Path $_.FullName })
+}
+
+# Guard log lines after the first $Skip that match $Pattern.
+function Get-GuardLogMatches([int]$Skip, [string]$Pattern) {
+    @(Get-GuardLogLines | Select-Object -Skip $Skip | Where-Object { $_ -match $Pattern })
+}
+
+# Rewrites the Guard's attempt record (JSON, no BOM: the Guard reads a record
+# it cannot parse as no record at all).
+function Set-AttemptRecord([string]$Path, $Record) {
+    [IO.File]::WriteAllText($Path, ($Record | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
 }
 
 try {
@@ -445,6 +468,123 @@ try {
         # After the update every staged file exists; none can be touched.
         $updateEvidence.standard_user_after = Test-StandardUserWrites $smokeUser $smokePassword $controlDir "after"
         Add-StandardUserChecks $updateEvidence.standard_user_after "after"
+
+        # Reaching the named version clears the attempt record, so this
+        # success cannot hold back the next update to the same version.
+        $recordCleared = Wait-Until { -not (Test-Path $attemptRecord) } 45 1
+        Add-Check "update_attempt_record_cleared" ([bool]$recordCleared) "$attemptRecord gone within 45 s of the update"
+    }
+
+    # 9. Locked downgrade leg (#69). The Client restarts at the start of each
+    # half, which restarts its shutdown grace, so each half gets 3 minutes.
+    if ($updateLeg -and $NewerClientDir -and $clientLaunchedBy -eq "guard") {
+        $locked = [ordered]@{}
+        $script:updateReport.locked_downgrade = $locked
+        $adminVersion = (Invoke-RestMethod -Uri "http://127.0.0.1:3210/api/health" -UseBasicParsing -TimeoutSec 5).version
+        $newerInstaller = Find-InstallerIn $NewerClientDir
+        $newerVersion = [regex]::Match($newerInstaller.Name, '_(\d+\.\d+\.\d+)_').Groups[1].Value
+        $locked.admin_version = $adminVersion
+        $locked.newer_version = $newerVersion
+        $pcId = $approved.id
+        $getPc = {
+            $dashboard = Invoke-RestMethod -Uri "$webAdmin/dashboard" -WebSession $web -UseBasicParsing -TimeoutSec 5
+            $dashboard.pcs | Where-Object { $_.id -eq $pcId } | Select-Object -First 1
+        }
+        $logStart = @(Get-GuardLogLines).Count
+
+        # Holds the Client executable open, read sharing only, from the moment
+        # the Update Cover is up and the Client is gone until the installer has
+        # come and gone (mechanism: ledger row 39).
+        $lockFlag = Join-Path $payloadRoot "openpiso-client-lock.txt"
+        Remove-Item -Path $lockFlag -Force -ErrorAction SilentlyContinue
+        $script:lockJob = Start-Job -ArgumentList $clientExe, $lockFlag -ScriptBlock {
+            param($exe, $flag)
+            $end = (Get-Date).AddSeconds(170)
+            while ((Get-Date) -lt $end) {
+                if ((Get-Process openpiso-update-cover -ErrorAction SilentlyContinue) -and -not (Get-Process openpiso-client -ErrorAction SilentlyContinue)) {
+                    $file = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
+                    Set-Content -Path $flag -Value "taken $(Get-Date -Format o)"
+                    $seen = $false
+                    $holdEnd = (Get-Date).AddSeconds(60)
+                    while ((Get-Date) -lt $holdEnd) {
+                        if (Get-Process openpiso-client-update-setup -ErrorAction SilentlyContinue) { $seen = $true } elseif ($seen) { break }
+                        Start-Sleep -Milliseconds 200
+                    }
+                    $file.Close()
+                    Add-Content -Path $flag -Value "released $(Get-Date -Format o) installer_seen=$seen"
+                    return
+                }
+                Start-Sleep -Milliseconds 50
+            }
+        }
+
+        # Install the newer Client by hand; its Guard is then named the Admin's
+        # (older) version and downgrades. The record from the update above must
+        # not hold it back.
+        $proc = Start-Process -FilePath $newerInstaller.FullName -ArgumentList "/S" -Wait -PassThru
+        Add-Check "locked_newer_installer_exit" ($proc.ExitCode -eq 0) "$($newerInstaller.Name) exit code $($proc.ExitCode)"
+        $guardHashNewer = (Get-FileHash -Path $guardExe -Algorithm SHA256).Hash
+        $halfDeadline = (Get-Date).AddMinutes(3)
+        $stale = $null
+        while (-not $stale -and (Get-Date) -lt $halfDeadline) {
+            $stale = Get-GuardLogMatches $logStart "still not on the named version" | Select-Object -First 1
+            if (-not $stale) { Start-Sleep -Seconds 1 }
+        }
+        $staleAt = Get-Date
+        $locked.lock_flag = @(Get-Content -Path $lockFlag -ErrorAction SilentlyContinue)
+        Add-Check "locked_lock_taken" ([bool]($locked.lock_flag -match "^taken")) "openpiso-client.exe held: $($locked.lock_flag -join ' / ')"
+        Add-Check "locked_downgrade_ran" ((Get-GuardLogMatches $logStart "running the installer").Count -ge 1) "the newer Guard ran the installer"
+        Add-Check "locked_guard_replaced" ((Get-FileHash -Path $guardExe -Algorithm SHA256).Hash -ne $guardHashNewer) "client-guard.exe replaced by the Admin's version"
+        Add-Check "locked_stale_client_logged" ([bool]$stale) "new Guard logs 'the Client is still not on the named version' within 3 min"
+        $reported = Get-GuardLogMatches $logStart "Client reported its Admin endpoint" | Select-Object -Last 1
+        Add-Check "locked_client_still_newer" ($reported -match [regex]::Escape($newerVersion)) "last endpoint report carries $newerVersion"
+
+        # No retry inside the hold, while the failure is on the PC list.
+        $coversBefore = (Get-GuardLogMatches $logStart "Update Cover started").Count
+        Start-Sleep -Seconds 40
+        $locked.covers_in_hold = (Get-GuardLogMatches $logStart "Update Cover started").Count - $coversBefore
+        Add-Check "locked_no_retry_in_hold" ($locked.covers_in_hold -eq 0) "no new 'Update Cover started' in $([math]::Round(((Get-Date) - $staleAt).TotalSeconds)) s after the stale-Client log"
+        $record = Get-Content -Path $attemptRecord -Raw | ConvertFrom-Json
+        $locked.record_after_failure = $record
+        Add-Check "locked_attempt_recorded" ($record.named_version -eq $adminVersion -and $record.attempts -eq 1) "attempt.json: $($record | ConvertTo-Json -Compress)"
+        $pc = & $getPc
+        $locked.pc_after_failure = $pc
+        Add-Check "locked_pc_marked_failed" ($pc.client_version -eq $newerVersion -and $pc.client_version_differs -and $pc.client_update_failed) "PC JSON: client_version $($pc.client_version), differs $($pc.client_version_differs), update failed $($pc.client_update_failed)"
+
+        # At the attempt bound the Guard gives up, even with the hold past.
+        $record.attempts = 3
+        $record.unix_seconds = [int64]$record.unix_seconds - 660
+        Set-AttemptRecord $attemptRecord $record
+        $givenUp = Wait-Until { (Get-GuardLogMatches $logStart "giving up on this version").Count -ge 1 } 30 1
+        Add-Check "locked_gives_up_at_bound" ([bool]$givenUp) "Guard logs 'giving up on this version' with attempts = 3 and the hold past"
+        Start-Sleep -Seconds 12
+        Add-Check "locked_no_attempt_after_giving_up" ((Get-GuardLogMatches $logStart "Update Cover started").Count -eq $coversBefore) "no new 'Update Cover started' after giving up"
+
+        # Below the bound with the hold past (aged by the script, not waited
+        # out), the next poll repairs the Client and clears the record.
+        $record.attempts = 1
+        Set-AttemptRecord $attemptRecord $record
+        $halfDeadline = (Get-Date).AddMinutes(3)
+        $repaired = $null
+        while (-not $repaired -and (Get-Date) -lt $halfDeadline) {
+            $repaired = Get-GuardLogMatches $logStart "Client reported its Admin endpoint" | Select-Object -Last 1 |
+                Where-Object { $_ -match [regex]::Escape($adminVersion) }
+            if (-not $repaired) { Start-Sleep -Seconds 1 }
+        }
+        Add-Check "locked_repair_ran" ((Get-GuardLogMatches $logStart "Update Cover started").Count -gt $coversBefore) "a later attempt started"
+        Add-Check "locked_client_repaired" ([bool]$repaired) "the Client reports $adminVersion within 3 min"
+        $recordCleared = Wait-Until { -not (Test-Path $attemptRecord) } 30 1
+        Add-Check "locked_attempt_record_cleared" ([bool]$recordCleared) "$attemptRecord gone once the Client is on $adminVersion"
+        $pc = Wait-Until { $p = & $getPc; if ($p.client_version -eq $adminVersion) { $p } } 30 2
+        $locked.pc_after_repair = $pc
+        Add-Check "locked_pc_mark_cleared" ($pc -and -not $pc.client_version_differs -and -not $pc.client_update_failed) "PC JSON: client_version $($pc.client_version), differs $($pc.client_version_differs), update failed $($pc.client_update_failed)"
+        Add-Check "locked_guard_running_after" ("$((Get-Service -Name $guardService).Status)" -eq "Running") "$guardService is Running"
+        Add-Check "locked_client_running_after" ([bool](Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue)) "openpiso-client is running"
+        $lockedLines = @(Get-GuardLogLines | Select-Object -Skip $logStart)
+        Add-Check "locked_no_tamper_kill" (-not ($lockedLines | Where-Object { $_ -match "Tamper Kill detected" })) "no Tamper Kill in the Guard log during the leg"
+        New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+        Set-Content -Path (Join-Path $OutDir "client-update-locked-guard-log.txt") -Encoding UTF8 -Value @(
+            $lockedLines | Where-Object { $_ -match "Client Update|Client Guard starting|Client liveness|Client exit accepted|Admin endpoint|Tamper Kill" })
     }
 } catch {
     # A failed check already recorded itself; anything else is a script error.
@@ -454,6 +594,7 @@ try {
         Write-Host "FAIL script_error: $($_.Exception.Message)"
     }
 } finally {
+    if ($lockJob) { try { Stop-Job $lockJob; Remove-Job $lockJob -Force } catch {} }
     # Stop the Guard first, or it relaunches the Client every 15 s.
     try { sc.exe stop $guardService | Out-Null } catch {}
     try { sc.exe config $guardService start= disabled | Out-Null } catch {}
