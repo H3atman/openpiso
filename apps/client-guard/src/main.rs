@@ -562,11 +562,10 @@ fn run_guard_loop() {
                 relaunch_retries = 0;
                 clear_end_session_notice();
                 // The Update Cover waits for this marker (ADR-0094).
-                let marker = update_cover::client_up_marker();
-                if let Some(directory) = marker.parent() {
-                    let _ = std::fs::create_dir_all(directory);
+                if let Ok(directory) = client_update::staging_dir() {
+                    let _ = std::fs::create_dir_all(&directory);
+                    let _ = std::fs::write(directory.join(update_cover::CLIENT_UP_MARKER), b"");
                 }
-                let _ = std::fs::write(&marker, b"");
                 shared.set_client_connected(true);
                 shared.set_disarmed(false);
                 info!(target: "openpiso_client_guard", "Client liveness established");

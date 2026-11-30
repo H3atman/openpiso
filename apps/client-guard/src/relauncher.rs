@@ -71,10 +71,14 @@ impl Drop for ClientProcess {
 pub const CLIENT_EXE: &str = "openpiso-client.exe";
 
 /// Pure seam: the Client path implied by the directory the Guard runs from.
-///
-/// Tauri places configured resources under `$INSTDIR\resources`, while the
-/// Client executable is installed at `$INSTDIR`.
 pub fn client_path_in(guard_dir: &Path) -> PathBuf {
+    install_dir_of(guard_dir).join(CLIENT_EXE)
+}
+
+/// The install directory implied by the directory the Guard runs from. Tauri
+/// places configured resources under `$INSTDIR\resources`, while the Client
+/// executable is installed at `$INSTDIR`.
+fn install_dir_of(guard_dir: &Path) -> PathBuf {
     let mut install_dir = guard_dir.to_path_buf();
     if install_dir
         .file_name()
@@ -82,7 +86,16 @@ pub fn client_path_in(guard_dir: &Path) -> PathBuf {
     {
         install_dir.pop();
     }
-    install_dir.join(CLIENT_EXE)
+    install_dir
+}
+
+/// The install directory of the running Guard (`$INSTDIR`).
+pub fn install_dir() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let guard_dir = exe
+        .parent()
+        .ok_or_else(|| "Guard executable has no parent directory".to_owned())?;
+    Ok(install_dir_of(guard_dir))
 }
 
 /// The installed Client path, verified to exist.
@@ -90,12 +103,7 @@ pub fn client_path_in(guard_dir: &Path) -> PathBuf {
 /// Both relaunch and pipe-client validation go through here, so they can never
 /// disagree about which image is the Client.
 pub fn resolve_client_path() -> Result<PathBuf, String> {
-    let guard_dir = std::env::current_exe()
-        .map_err(|error| error.to_string())?
-        .parent()
-        .map(PathBuf::from)
-        .ok_or_else(|| "Guard executable has no parent directory".to_owned())?;
-    let client_path = client_path_in(&guard_dir);
+    let client_path = install_dir()?.join(CLIENT_EXE);
     if !client_path.is_file() {
         return Err(format!(
             "Client executable not found at {}",
