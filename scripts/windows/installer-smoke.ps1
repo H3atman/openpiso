@@ -20,8 +20,10 @@
 # heartbeat), the current Client installer from -InstallerDir is signed with
 # -UpdateKey and offered by the running Admin. The leg first withdraws the
 # version (signature removed) once the Guard has downloaded it, and checks the
-# Guard stands down without touching the Client; it then restores the
-# signature and watches the Guard replace itself and the Client,
+# Guard stands down without touching the Client. Then a forced abort: with the
+# Guard's image held open the installer must abort, and the Guard must stay up
+# and bring the Client back. It then restores the signature and watches the
+# Guard replace itself and the Client,
 # and keeps a timeline and the Guard's log lines in -OutDir as evidence. A
 # throwaway standard (non-admin) local user then tries, before and after the
 # update, every way to plant, replace or modify a file in the staging folder
@@ -100,6 +102,10 @@ function Find-InstallerIn([string]$Dir) {
 
 function Find-Installer([string]$SubDir) {
     return Find-InstallerIn (Join-Path $InstallerDir $SubDir)
+}
+
+function Get-GuardProcessId {
+    (Get-CimInstance Win32_Service -Filter "Name='$guardService'").ProcessId
 }
 
 # LogonUser for the standard-user probes; the token is impersonated in-process.
@@ -503,6 +509,54 @@ try {
         Add-Check "standdown_same_client" ($clientPidsBefore.Count -ge 1 -and "$clientPidsBefore" -eq "$clientPidsAfter") "openpiso-client pids $($updateEvidence.standdown_client_pids)"
         Add-Check "standdown_cover_closed" ([bool]$coverClosed) "no openpiso-update-cover process within 10 s of the stand-down"
         Add-Check "standdown_no_attempt_record" (-not (Test-Path $attemptRecord)) "$attemptRecord absent"
+
+        # Forced abort (#67). Holding the Guard's image open without delete
+        # sharing stops the installer from moving it aside, so the installer
+        # aborts after the Guard has already stopped the Client. The Guard must
+        # report the failure, never stop, keep its binary, relaunch the Client
+        # and let the cover close.
+        $abortLogBefore = @(Get-GuardLogLines).Count
+        $guardPidBefore = Get-GuardProcessId
+        $guardImageLock = [IO.File]::Open($guardExe, "Open", "Read", "Read")
+        try {
+            Move-Item -Path "$signaturePath.withdrawn" -Destination $signaturePath -Force
+            $abortFailure = Wait-Until {
+                Get-GuardLogLines | Select-Object -Skip $abortLogBefore |
+                    Where-Object { $_ -match "Client Update failed" -and $_ -match "installer exited" } | Select-Object -First 1
+            } 90 1
+            Move-Item -Path $signaturePath -Destination "$signaturePath.withdrawn" -Force
+        } finally {
+            $guardImageLock.Close()
+        }
+        $abortClient = Wait-Until { Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue } 60 1
+        $abortCoverClosed = Wait-Until { -not (Get-Process -Name "openpiso-update-cover" -ErrorAction SilentlyContinue) } 30 1
+        New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+        Set-Content -Path (Join-Path $OutDir "client-update-abort-guard-log.txt") -Encoding UTF8 `
+            -Value @(Get-GuardLogLines | Select-Object -Skip $abortLogBefore | Where-Object { $_ -match "Client Update|Client Guard starting|Client liveness|Tamper Kill" })
+        $updateEvidence.abort_failure = "$abortFailure"
+        Add-Check "abort_reported" ($null -ne $abortFailure) "Guard logged the installer's failure: $abortFailure"
+        Add-Check "abort_guard_never_stopped" ((Get-GuardProcessId) -eq $guardPidBefore -and "$((Get-Service -Name $guardService).Status)" -eq "Running") "$guardService still Running as pid $guardPidBefore"
+        Add-Check "abort_guard_unchanged" ((Get-FileHash -Path $guardExe -Algorithm SHA256).Hash -eq $guardHashBefore) "client-guard.exe hash unchanged"
+        Add-Check "abort_client_relaunched" ($null -ne $abortClient) "openpiso-client running again within 60 s"
+        Add-Check "abort_cover_closed" ($null -ne $abortCoverClosed) "openpiso-update-cover gone within 30 s"
+
+        # The Guard holds a failed version back, on disk and in memory; clear
+        # both so the upgrade can follow at once. A running Client does not
+        # reconnect to a restarted Guard, so end it while the Guard is stopped
+        # (no Tamper Kill) and let the new Guard relaunch it.
+        Stop-Service -Name $guardService
+        Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue | Stop-Process -Force
+        Remove-Item -Path $attemptRecord -Force -ErrorAction SilentlyContinue
+        $logBefore = @(Get-GuardLogLines).Count
+        Start-Service -Name $guardService
+        $endpointAgain = Wait-Until {
+            @(Get-GuardLogLines | Select-Object -Skip $logBefore | Where-Object { $_ -match "Client reported its Admin endpoint" }).Count -ge 1
+        } 90 2
+        Add-Check "abort_reset" ([bool]$endpointAgain) "Guard restarted and the relaunched Client reported its endpoint"
+        $logBefore = @(Get-GuardLogLines).Count
+        # The Client was just relaunched, so its shutdown grace starts again.
+        $deadline = (Get-Date).AddMinutes(3)
+
         Move-Item -Path "$signaturePath.withdrawn" -Destination $signaturePath -Force
         $triggeredAt = Get-Date
 
