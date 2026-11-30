@@ -751,6 +751,11 @@ try {
         # not hold it back.
         $proc = Start-Process -FilePath $newerInstaller.FullName -ArgumentList "/S" -Wait -PassThru
         Add-Check "locked_newer_installer_exit" ($proc.ExitCode -eq 0) "$($newerInstaller.Name) exit code $($proc.ExitCode)"
+        # A manual install kills the running Client while the Guard watches,
+        # which the Guard records as a Tamper Kill. That is main's behaviour for
+        # any hand-run upgrade, not part of Client Update, so the Tamper Kill
+        # check below starts after it.
+        $logAfterManualInstall = @(Get-GuardLogLines).Count
         $guardHashNewer = (Get-FileHash -Path $guardExe -Algorithm SHA256).Hash
         $halfDeadline = (Get-Date).AddMinutes(3)
         $stale = $null
@@ -808,8 +813,9 @@ try {
         Add-Check "locked_pc_mark_cleared" ($pc -and -not $pc.client_version_differs -and -not $pc.client_update_failed) "PC JSON: client_version $($pc.client_version), differs $($pc.client_version_differs), update failed $($pc.client_update_failed)"
         Add-Check "locked_guard_running_after" ("$((Get-Service -Name $guardService).Status)" -eq "Running") "$guardService is Running"
         Add-Check "locked_client_running_after" ([bool](Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue)) "openpiso-client is running"
-        $lockedLines = @(Get-GuardLogLines | Select-Object -Skip $logStart)
-        Add-Check "locked_no_tamper_kill" (-not ($lockedLines | Where-Object { $_ -match "Tamper Kill detected" })) "no Tamper Kill in the Guard log during the leg"
+        @(Get-GuardLogLines | Select-Object -Skip $logStart) | Set-Content -Path (Join-Path $OutDir "client-update-locked-guard-log.txt") -Encoding UTF8
+        $lockedLines = @(Get-GuardLogLines | Select-Object -Skip $logAfterManualInstall)
+        Add-Check "locked_no_tamper_kill" (-not ($lockedLines | Where-Object { $_ -match "Tamper Kill detected" })) "no Tamper Kill in the Guard log after the manual install (Guard-driven downgrade and repair)"
         New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
         Set-Content -Path (Join-Path $OutDir "client-update-locked-guard-log.txt") -Encoding UTF8 -Value @(
             $lockedLines | Where-Object { $_ -match "Client Update|Client Guard starting|Client liveness|Client exit accepted|Admin endpoint|Tamper Kill" })
