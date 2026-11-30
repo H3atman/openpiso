@@ -28,8 +28,7 @@ use crate::{
     accounts::{self, AccountCreator},
     audit::{self, NewAuditEvent},
     auth::{AccountToken, AccountTokens},
-    client_update,
-    db,
+    client_update, db,
     diagnostic_request::DiagnosticRequestRegistry,
     errors::AppError,
     events::EventHub,
@@ -1135,7 +1134,10 @@ async fn client_version_for(
         return Ok(None);
     };
     if let Some(pc_id) = pc_id {
-        let pc = state.sessions.enrich_pc(db::pcs::pc(&state.pool, pc_id).await?).await;
+        let pc = state
+            .sessions
+            .enrich_pc(db::pcs::pc(&state.pool, pc_id).await?)
+            .await;
         if pc.active_session.is_some() || pc.remaining_seconds > 0 {
             return Ok(None);
         }

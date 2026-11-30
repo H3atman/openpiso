@@ -362,15 +362,14 @@ fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
 /// truncated or oversized download must never reach the signature check as if
 /// it were the file.
 fn http_get(host: &str, port: u16, path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut stream =
-        TcpStream::connect((host, port)).map_err(|error| format!("connect {host}:{port}: {error}"))?;
+    let mut stream = TcpStream::connect((host, port))
+        .map_err(|error| format!("connect {host}:{port}: {error}"))?;
     stream
         .set_read_timeout(Some(DOWNLOAD_TIMEOUT))
         .and_then(|()| stream.set_write_timeout(Some(DOWNLOAD_TIMEOUT)))
         .map_err(|error| error.to_string())?;
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
-    );
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(request.as_bytes())
         .map_err(|error| format!("send {path}: {error}"))?;
@@ -399,7 +398,10 @@ fn http_get(host: &str, port: u16, path: &str, max_bytes: usize) -> Result<Vec<u
     let body = &raw[split + 4..];
     let mut lines = head.lines();
     if !lines.next().is_some_and(|status| status.contains(" 200")) {
-        return Err(format!("{path}: {}", head.lines().next().unwrap_or("no status")));
+        return Err(format!(
+            "{path}: {}",
+            head.lines().next().unwrap_or("no status")
+        ));
     }
     let declared: usize = lines
         .find_map(|line| {

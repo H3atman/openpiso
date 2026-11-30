@@ -144,7 +144,10 @@ pub fn relaunch(report: Option<TamperKillArgs>) -> Result<ClientProcess, String>
 ///
 /// On non-Windows or debug builds, logs and returns `Ok` without launching.
 #[cfg(all(windows, not(debug_assertions)))]
-pub fn launch_in_user_session(exe_path: &Path, command_line: &str) -> Result<ClientProcess, String> {
+pub fn launch_in_user_session(
+    exe_path: &Path,
+    command_line: &str,
+) -> Result<ClientProcess, String> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;

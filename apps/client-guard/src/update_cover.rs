@@ -15,7 +15,9 @@ use std::path::PathBuf;
 
 /// Written by the Guard when a verified Client connects; read by the cover.
 pub fn client_up_marker() -> PathBuf {
-    crate::endpoint::state_dir().join("update").join("client-up")
+    crate::endpoint::state_dir()
+        .join("update")
+        .join("client-up")
 }
 
 #[cfg(not(windows))]
@@ -34,15 +36,15 @@ mod win {
 
     use super::client_up_marker;
 
-/// The cover never outlives a failed update by more than this.
-const HARD_LIMIT: Duration = Duration::from_secs(120);
+    /// The cover never outlives a failed update by more than this.
+    const HARD_LIMIT: Duration = Duration::from_secs(120);
 
-/// After the new Client connects, keep covering while its Fullscreen Lock
-/// paints, so the desktop is never visible between the two.
-const LOCK_PAINT_GRACE: Duration = Duration::from_secs(3);
+    /// After the new Client connects, keep covering while its Fullscreen Lock
+    /// paints, so the desktop is never visible between the two.
+    const LOCK_PAINT_GRACE: Duration = Duration::from_secs(3);
 
-/// The one fixed line shown on the cover.
-const COVER_TEXT: &str = "Updating this PC. Please wait.";
+    /// The one fixed line shown on the cover.
+    const COVER_TEXT: &str = "Updating this PC. Please wait.";
 
     type Hwnd = isize;
     type Hdc = isize;
@@ -177,8 +179,15 @@ const COVER_TEXT: &str = "Updating this PC. Please wait.";
         fn EndPaint(hwnd: Hwnd, paint: *const PaintStruct) -> i32;
         fn FillRect(hdc: Hdc, rect: *const Rect, brush: Handle) -> i32;
         fn DrawTextW(hdc: Hdc, text: *const u16, count: i32, rect: *mut Rect, format: u32) -> i32;
-        fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32)
-            -> i32;
+        fn SetWindowPos(
+            hwnd: Hwnd,
+            after: Hwnd,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
     }
 
     #[link(name = "gdi32")]

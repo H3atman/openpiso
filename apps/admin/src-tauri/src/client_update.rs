@@ -17,7 +17,12 @@ fn payload_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("OPENPISO_CLIENT_PAYLOAD_DIR") {
         return Some(PathBuf::from(dir));
     }
-    Some(std::env::current_exe().ok()?.parent()?.join("client-update"))
+    Some(
+        std::env::current_exe()
+            .ok()?
+            .parent()?
+            .join("client-update"),
+    )
 }
 
 /// The path of one payload file, when this Admin carries a Client.
