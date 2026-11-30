@@ -13,6 +13,9 @@ const pc: Pc = {
   shutdown_grace_seconds: 0,
   active_session: null,
   last_seen_at: null,
+  client_version: null,
+  client_version_differs: false,
+  client_update_failed: false,
 };
 
 describe("reduceAdjustment", () => {
@@ -33,6 +36,9 @@ describe("reduceAdjustment", () => {
           shutdown_grace_seconds: 0,
           active_session: null,
           last_seen_at: null,
+          client_version: null,
+          client_version_differs: false,
+          client_update_failed: false,
         },
       ],
       submitting: false,
@@ -121,6 +127,9 @@ describe("reduceAdjustment", () => {
           shutdown_grace_seconds: 0,
           active_session: null,
           last_seen_at: null,
+          client_version: null,
+          client_version_differs: false,
+          client_update_failed: false,
         },
       ],
       submitting: false,

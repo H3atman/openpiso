@@ -1040,6 +1040,17 @@ Returns all visible PCs (the dashboard's PC list). Each PC includes nullable
 A positive value means the Client clock is behind; Web Admin shows a standing
 inline advisory when the absolute value exceeds 60 seconds.
 
+Each PC also includes nullable `client_version`, the Client version it last
+reported in a Heartbeat, and `client_version_differs`, the Admin's verdict that
+this version is reported and differs from the Admin's own (ADR-0094). The mark
+is for the Owner only; such a PC stays rentable. Web Admin shows both and
+computes neither.
+
+Each PC also includes `client_update_failed`: true when this PC's Guard last
+reported (`client_update_failed_version` on the Guard Poll) that its Client
+Update to the Admin's own version failed or left the Client on another
+version, and only while `client_version_differs` is true.
+
 `GET /api/pcs/:id`
 
 Returns one PC or `404` when the ID is unknown. Owner/web-admin only —
@@ -1306,6 +1317,12 @@ Request body:
   batch, so Admin may append the same lines twice. A poll without
   `forwarded` behaves exactly as it did before the widening, including
   "stay on" for an unknown MAC.
+- `client_update_failed_version` — optional (ADR-0094): the version the Guard
+  was named and its last Client Update failed to bring the Client to. Absent
+  when there is no such failure, including once the Client reaches the named
+  version. Admin stores it for a registered PC (a poll without it clears it)
+  and derives the `Pc` JSON's `client_update_failed` from it; it never changes
+  the answer.
 
 Response:
 
@@ -1320,6 +1337,18 @@ an error — a Guard that cannot be identified is never left guessing. The one
 exception is a poll that carries a `forwarded` batch from such a sender, which
 is refused with `401` so its lines are never acknowledged for something Admin
 never stored.
+
+`client_version` (Client Update,
+[ADR-0094](adr/0094-client-update-from-the-server-pc.md)) is present only when
+the PC has no session of any kind (no guest time, no signed-in account), the
+Admin carries a signature file, and the `ProductVersion` read from the version
+resource of the Client installer it carries equals the Admin's own version.
+A missing, incomplete or unreadable payload, or one of another version, names
+nothing. The Guard ignores a named version that is empty, longer than 64
+bytes, or has characters other than ASCII letters, digits, `.`, `-` and `+`.
+The installer and its signature are served byte for byte, streamed with an
+exact `Content-Length` (never chunked), on `GET /api/client-update/installer`
+and `GET /api/client-update/installer.sig` (`404` when absent).
 
 The endpoint resolves the PC read-only by MAC. Unlike the heartbeat it can
 never create, bind, or rebind a `pcs` row, and it writes no session, money,

@@ -48,7 +48,8 @@ tauri-plugin-updater = { version = "2", default-features = false, features = ["r
 auto-launch = "0.5"
 thiserror.workspace = true
 tempfile = "3"
-tokio.workspace = true
+# `fs` and `io-util` stream the Client Update installer (ADR-0094).
+tokio = { workspace = true, features = ["fs", "io-util"] }
 tokio-stream.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true

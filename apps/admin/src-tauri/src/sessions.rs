@@ -912,7 +912,7 @@ impl SessionStore {
             input.mac,
             input.source_ip,
             input.hostname,
-            input.client_version,
+            Some(input.client_version),
             clock_difference_ms,
             guard_write,
         )

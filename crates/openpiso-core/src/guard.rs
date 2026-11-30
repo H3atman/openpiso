@@ -39,12 +39,32 @@ pub enum GuardMessage {
     /// looks the PC up read-only and the Guard still decides everything local
     /// by itself.
     AdminEndpoint { url: String, mac: String },
+    /// The Client's own version, for the Guard's Client Update check
+    /// (ADR-0094). Sent just before `AdminEndpoint`, as its own message so a
+    /// Guard from before Client Update, which ignores unknown tags, still
+    /// learns the endpoint.
+    ClientVersion(String),
+}
+
+/// Longest Client version accepted; real ones are a few bytes.
+const MAX_CLIENT_VERSION_BYTES: usize = 64;
+
+/// Whether `version` is a plausible Client version: non-empty, short, and only
+/// ASCII letters, digits, `.`, `-` and `+`. Used for the version the Client
+/// reports over the pipe and the one the Admin names in the Guard Poll.
+pub fn is_valid_client_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= MAX_CLIENT_VERSION_BYTES
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
 }
 
 impl GuardMessage {
     const CLEAN_EXIT_TAG: u8 = 0x01;
     const OS_SHUTDOWN_TAG: u8 = 0x02;
     const ADMIN_ENDPOINT_TAG: u8 = 0x03;
+    const CLIENT_VERSION_TAG: u8 = 0x04;
     /// Separates the two text fields of an endpoint message. Neither a URL
     /// nor a MAC may contain it, so the split is unambiguous.
     const FIELD_SEPARATOR: u8 = b'\n';
@@ -59,6 +79,11 @@ impl GuardMessage {
                 bytes.extend_from_slice(url.as_bytes());
                 bytes.push(Self::FIELD_SEPARATOR);
                 bytes.extend_from_slice(mac.as_bytes());
+                bytes
+            }
+            Self::ClientVersion(version) => {
+                let mut bytes = vec![Self::CLIENT_VERSION_TAG];
+                bytes.extend_from_slice(version.as_bytes());
                 bytes
             }
         }
@@ -91,6 +116,10 @@ impl GuardMessage {
                     url: url.to_owned(),
                     mac: mac.to_owned(),
                 })
+            }
+            [Self::CLIENT_VERSION_TAG, version @ ..] => {
+                let version = std::str::from_utf8(version).ok()?;
+                is_valid_client_version(version).then(|| Self::ClientVersion(version.to_owned()))
             }
             _ => None,
         }
@@ -132,6 +161,26 @@ mod tests {
             mac: "aa:bb:cc:dd:ee:ff".to_owned(),
         };
         assert_eq!(GuardMessage::decode(&message.encode()), Some(message));
+    }
+
+    #[test]
+    fn an_older_guard_still_learns_the_endpoint_from_a_newer_client() {
+        // A Guard from before Client Update decodes only `0x03 url \n mac`
+        // and logs-and-ignores any tag it does not know. So the endpoint stays
+        // byte-for-byte that format, and the version rides its own message.
+        let endpoint = GuardMessage::AdminEndpoint {
+            url: "http://192.168.1.2:3210".to_owned(),
+            mac: "aa:bb:cc:dd:ee:ff".to_owned(),
+        };
+        assert_eq!(
+            endpoint.encode(),
+            b"\x03http://192.168.1.2:3210\naa:bb:cc:dd:ee:ff".to_vec()
+        );
+        let version = GuardMessage::ClientVersion("0.12.13".to_owned());
+        assert_eq!(version.encode(), b"\x040.12.13".to_vec());
+        assert_eq!(GuardMessage::decode(&version.encode()), Some(version));
+        assert_eq!(GuardMessage::decode(b"\x04"), None);
+        assert_eq!(GuardMessage::decode(b"\x040.12.13\nx"), None);
     }
 
     #[test]

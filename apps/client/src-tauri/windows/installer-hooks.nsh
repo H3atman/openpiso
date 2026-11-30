@@ -21,7 +21,62 @@
   !define GUARD_SERVICE "OpenPisoClientGuard"
   !define GUARD_EXE "$INSTDIR\resources\client-guard.exe"
   !define OLD_GUARD_EXE "$INSTDIR\resources\openpiso-client-guard.exe"
+  !define GUARD_BACKUP "$INSTDIR\resources\client-guard.previous.exe"
 !endif
+
+; Make sure a Guard is running before an install that already asked the Guard
+; to stop gives up. A Guard that did not stop in time is ended, then the
+; registered service is started again. Callers Abort right after, so the
+; install still fails visibly.
+Function OpenPisoGuardStartAgain
+  nsExec::ExecToLog 'taskkill /F /FI "SERVICES eq ${GUARD_SERVICE}"'
+  Pop $R8
+  StrCpy $R8 0
+  wait_stopped:
+    nsExec::ExecToLog 'cmd /C "sc query ${GUARD_SERVICE} | find /I "STOPPED""'
+    Pop $R9
+    ${If} $R9 != 0
+    ${AndIf} $R8 < 20
+      IntOp $R8 $R8 + 1
+      Sleep 500
+      Goto wait_stopped
+    ${EndIf}
+  nsExec::ExecToLog 'sc start "${GUARD_SERVICE}"'
+  Pop $R8
+FunctionEnd
+
+!macro NSIS_HOOK_PREINSTALL
+  ; Keep a working Guard running until its replacement is validated, even
+  ; when this installer is run by that very Guard (Client Update, ADR-0094).
+  ; Windows will not overwrite the image of a running process, and the silent
+  ; installer skips a file it cannot open yet exits 0, but it does allow the
+  ; image to be renamed. So move the running image aside and put a copy back:
+  ; `File` then overwrites the copy, the service keeps running from the moved
+  ; image until POSTINSTALL restarts it, and an abort anywhere in between
+  ; leaves a working Guard at GUARD_EXE. POSTINSTALL rolls back to the
+  ; previous image if the new Guard will not start.
+  Delete "${GUARD_BACKUP}"
+  IfFileExists "${GUARD_EXE}" 0 guard_preinstall_done
+    ClearErrors
+    Rename "${GUARD_EXE}" "${GUARD_BACKUP}"
+    IfErrors 0 guard_moved_aside
+      DetailPrint "ERROR: could not move ${GUARD_EXE} aside"
+      MessageBox MB_ICONSTOP|MB_OK \
+        "Could not prepare the Client Guard for replacement. Nothing was changed.$\r$\n$\r$\n\
+        Restart the PC and retry the install as Administrator." /SD IDOK
+      Abort
+    guard_moved_aside:
+    CopyFiles /SILENT "${GUARD_BACKUP}" "${GUARD_EXE}"
+    IfErrors 0 guard_preinstall_done
+      ; Put the running image back where the service expects it.
+      Rename "${GUARD_BACKUP}" "${GUARD_EXE}"
+      DetailPrint "ERROR: could not copy ${GUARD_BACKUP} back"
+      MessageBox MB_ICONSTOP|MB_OK \
+        "Could not prepare the Client Guard for replacement. Nothing was changed.$\r$\n$\r$\n\
+        Retry the install as Administrator." /SD IDOK
+      Abort
+  guard_preinstall_done:
+!macroend
 
 !macro NSIS_HOOK_POSTINSTALL
   ; Validate the replacement before stopping a working Guard. An incomplete
@@ -59,6 +114,7 @@
         MessageBox MB_ICONSTOP|MB_OK \
           "Could not stop the existing Client Guard service. Close the Client \
           and retry the upgrade as Administrator." /SD IDOK
+        Call OpenPisoGuardStartAgain
         Abort
       ${EndIf}
       Sleep 500
@@ -70,6 +126,7 @@
     MessageBox MB_ICONSTOP|MB_OK \
       "Could not stop the existing Client Guard service (sc stop returned $R7). \
       Retry the upgrade as Administrator." /SD IDOK
+    Call OpenPisoGuardStartAgain
     Abort
   ${EndIf}
 
@@ -89,8 +146,7 @@
       "Could not register the Client Guard service (sc create returned $R7).$\r$\n$\r$\n\
       Tamper protection will NOT work. Re-run this installer as Administrator." \
       /SD IDOK
-    nsExec::ExecToLog 'sc start "${GUARD_SERVICE}"'
-    Pop $R8
+    Call OpenPisoGuardStartAgain
     Abort
   ${EndIf}
 
@@ -104,8 +160,7 @@
       "Could not point the Client Guard service at the new binary (sc config \
       returned $R7). Retry the upgrade as Administrator." /SD IDOK
     ; The old binPath is still registered; restore protection before aborting.
-    nsExec::ExecToLog 'sc start "${GUARD_SERVICE}"'
-    Pop $R8
+    Call OpenPisoGuardStartAgain
     Abort
   ${EndIf}
 
@@ -126,16 +181,25 @@
       Tamper protection will NOT work until this is resolved. Check Event Viewer \
       > Windows Logs > System, source 'Service Control Manager'." \
       /SD IDOK
-    ; Restore the previous package path before aborting the upgrade.
-    nsExec::ExecToLog 'sc config "${GUARD_SERVICE}" binPath= "$INSTDIR\resources\openpiso-client-guard.exe" start= auto'
-    Pop $R8
-    nsExec::ExecToLog 'sc start "${GUARD_SERVICE}"'
-    Pop $R8
+    ; Roll back to the Guard that was running before this install. The
+    ; service is stopped, so neither image is in use. An install from before
+    ; client-guard.exe has no moved-aside image, only the legacy path.
+    IfFileExists "${GUARD_BACKUP}" 0 guard_restore_legacy
+      Delete "${GUARD_EXE}"
+      Rename "${GUARD_BACKUP}" "${GUARD_EXE}"
+      Goto guard_restart_previous
+    guard_restore_legacy:
+      nsExec::ExecToLog 'sc config "${GUARD_SERVICE}" binPath= "${OLD_GUARD_EXE}" start= auto'
+      Pop $R8
+    guard_restart_previous:
+    Call OpenPisoGuardStartAgain
     Abort
   ${EndIf}
 
-  ; Remove the previous resource after the service has stopped using it.
-  ; Keeping it would leave a stale executable in upgraded installations.
+  ; Remove the previous resources after the service has stopped using them.
+  ; Keeping them would leave stale executables in upgraded installations. A
+  ; moved-aside image that cannot be deleted is removed by the next install.
+  Delete "${GUARD_BACKUP}"
   Delete "${OLD_GUARD_EXE}"
   IfFileExists "${OLD_GUARD_EXE}" guard_old_resource_not_removed guard_old_resource_removed
   guard_old_resource_not_removed:
@@ -156,6 +220,10 @@
   nsExec::ExecToLog 'sc stop "${GUARD_SERVICE}"'
   Pop $R7
   Sleep 2000  ; Give it a moment to stop gracefully
+  Delete "${GUARD_BACKUP}"
+  ; The Guard's Client Update staging folder (ADR-0094) is not an installed
+  ; file, so the template would leave it and with it $INSTDIR behind.
+  RMDir /r /REBOOTOK "$INSTDIR\update"
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

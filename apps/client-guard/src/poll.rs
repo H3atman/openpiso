@@ -27,11 +27,15 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 8 * 1024;
 
 /// The facts the Guard reports about itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuardReport {
     pub client_connected: bool,
     pub disarmed: bool,
     pub relaunch_attempts: i64,
+    /// The named version the last Client Update failed to bring the Client
+    /// to (ADR-0094). Absent otherwise, so the body keeps its older shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_update_failed_version: Option<String>,
 }
 
 /// The desired state the Admin answers with.
@@ -41,6 +45,10 @@ pub struct GuardState {
     pub power_off: bool,
     #[serde(default)]
     pub nonce: Option<String>,
+    /// The Client version this PC should run, named only while the Admin
+    /// considers the PC idle (ADR-0094). The Guard never decides timing.
+    #[serde(default)]
+    pub client_version: Option<String>,
 }
 
 /// The widened poll body (ADR-0078): the Guard's own facts, flattened exactly
@@ -123,7 +131,12 @@ pub fn parse_response(raw: &str) -> Option<GuardState> {
     if !status.contains(" 200") {
         return None;
     }
-    serde_json::from_str(body.trim()).ok()
+    let mut state: GuardState = serde_json::from_str(body.trim()).ok()?;
+    // A malformed named version names nothing; the rest of the order stands.
+    state.client_version = state
+        .client_version
+        .filter(|version| openpiso_core::guard::is_valid_client_version(version));
+    Some(state)
 }
 
 /// Perform one poll, optionally carrying a bounded batch of Forwarded
@@ -222,6 +235,7 @@ mod tests {
             Some(GuardState {
                 power_off: true,
                 nonce: Some("abc".to_owned()),
+                client_version: None,
             })
         );
     }
@@ -246,7 +260,32 @@ mod tests {
             Some(GuardState {
                 power_off: false,
                 nonce: None,
+                client_version: None,
             })
+        );
+    }
+
+    #[test]
+    fn an_empty_or_malformed_named_version_names_nothing() {
+        for named in ["", "1.2.3 ", "../evil", "1.2.3\\n", &"9".repeat(65)] {
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\n\r\n{}",
+                serde_json::json!({ "power_off": true, "nonce": "n", "client_version": named })
+            );
+            assert_eq!(
+                parse_response(&raw),
+                Some(GuardState {
+                    power_off: true,
+                    nonce: Some("n".to_owned()),
+                    client_version: None,
+                }),
+                "{named:?}"
+            );
+        }
+        let raw = "HTTP/1.1 200 OK\r\n\r\n{\"client_version\":\"0.12.13-rc.1+b7\"}";
+        assert_eq!(
+            parse_response(raw).and_then(|state| state.client_version),
+            Some("0.12.13-rc.1+b7".to_owned())
         );
     }
 
@@ -255,6 +294,7 @@ mod tests {
             client_connected: false,
             disarmed: false,
             relaunch_attempts: 2,
+            client_update_failed_version: None,
         }
     }
 

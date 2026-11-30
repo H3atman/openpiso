@@ -44,4 +44,6 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "registry"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 mac_address = "1.1"
+# Client Update signature check in the Client Guard (ADR-0094). Verify-only.
+minisign-verify = "0.2"
 get_if_addrs = "0.5"

@@ -11,6 +11,7 @@ pub mod autostart;
 pub mod backup;
 mod backup_scheduler;
 mod bundle_machinery;
+mod client_update;
 mod coin_debug_bundle;
 mod coin_source;
 mod commands;

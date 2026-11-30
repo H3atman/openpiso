@@ -21,6 +21,17 @@ pub struct GuardShared {
     /// Client connects, because the count is evidence about *this* failure and
     /// a recovered PC has none.
     relaunch_attempts: AtomicI64,
+    /// Whether a verified Client has reported its endpoint during this Guard
+    /// process's lifetime. A cached endpoint alone (ADR-0094: a diskless image
+    /// carries the master PC's) is enough to poll but not to act on a named
+    /// Client version.
+    endpoint_reported: AtomicBool,
+    /// The Client's own version as it reported it with its endpoint. `None`
+    /// until a Client reports one; an older Client never does.
+    client_version: Mutex<Option<String>>,
+    /// The named version the last Client Update failed to reach, reported on
+    /// every poll until the Client reaches the version it is named.
+    client_update_failed_version: Mutex<Option<String>>,
     /// Cached poll target, learned from the Client over the pipe.
     endpoint: Mutex<GuardEndpoint>,
 }
@@ -31,6 +42,9 @@ impl GuardShared {
             client_connected: AtomicBool::new(false),
             disarmed: AtomicBool::new(false),
             relaunch_attempts: AtomicI64::new(0),
+            endpoint_reported: AtomicBool::new(false),
+            client_version: Mutex::new(None),
+            client_update_failed_version: Mutex::new(None),
             endpoint: Mutex::new(endpoint),
         }
     }
@@ -60,7 +74,28 @@ impl GuardShared {
             client_connected: self.client_connected.load(Ordering::Relaxed),
             disarmed: self.disarmed.load(Ordering::Relaxed),
             relaunch_attempts: self.relaunch_attempts.load(Ordering::Relaxed),
+            client_update_failed_version: self
+                .client_update_failed_version
+                .lock()
+                .ok()
+                .and_then(|failed| failed.clone()),
         }
+    }
+
+    pub fn set_client_update_failed(&self, named_version: Option<&str>) {
+        if let Ok(mut failed) = self.client_update_failed_version.lock() {
+            *failed = named_version.map(str::to_owned);
+        }
+    }
+
+    pub fn endpoint_reported(&self) -> bool {
+        self.endpoint_reported.load(Ordering::Relaxed)
+    }
+
+    /// The version the connected Client reported, if any. A poisoned lock reads
+    /// as "unknown", which calls for an update rather than hiding one.
+    pub fn client_version(&self) -> Option<String> {
+        self.client_version.lock().ok()?.clone()
     }
 
     /// The cached endpoint, or `None` when the lock is poisoned — treated as
@@ -83,7 +118,16 @@ impl GuardShared {
     /// Record the Admin URL and MAC the Client just reported. Returns the
     /// endpoint to persist when it actually changed, so an unchanged
     /// reconnection does not rewrite the file on every Client start.
-    pub fn learn_endpoint(&self, url: &str, mac: &str) -> Option<GuardEndpoint> {
+    pub fn learn_endpoint(
+        &self,
+        url: &str,
+        mac: &str,
+        client_version: Option<String>,
+    ) -> Option<GuardEndpoint> {
+        self.endpoint_reported.store(true, Ordering::Relaxed);
+        if let Ok(mut version) = self.client_version.lock() {
+            *version = client_version;
+        }
         let mut endpoint = self.endpoint.lock().ok()?;
         if endpoint.admin_url.as_deref() == Some(url) && endpoint.mac.as_deref() == Some(mac) {
             return None;
@@ -134,13 +178,13 @@ mod tests {
     fn an_unchanged_endpoint_is_not_rewritten() {
         let shared = GuardShared::new(GuardEndpoint::default());
         assert!(shared
-            .learn_endpoint("http://a:3210", "aa:bb:cc:dd:ee:ff")
+            .learn_endpoint("http://a:3210", "aa:bb:cc:dd:ee:ff", None)
             .is_some());
         assert!(shared
-            .learn_endpoint("http://a:3210", "aa:bb:cc:dd:ee:ff")
+            .learn_endpoint("http://a:3210", "aa:bb:cc:dd:ee:ff", None)
             .is_none());
         assert!(shared
-            .learn_endpoint("http://b:3210", "aa:bb:cc:dd:ee:ff")
+            .learn_endpoint("http://b:3210", "aa:bb:cc:dd:ee:ff", None)
             .is_some());
     }
 
@@ -151,7 +195,7 @@ mod tests {
             ..GuardEndpoint::default()
         });
         let learned = shared
-            .learn_endpoint("http://a:3210", "aa:bb:cc:dd:ee:ff")
+            .learn_endpoint("http://a:3210", "aa:bb:cc:dd:ee:ff", None)
             .expect("changed");
         assert_eq!(learned.acted_nonce.as_deref(), Some("abc"));
         assert!(learned.is_pollable());
@@ -169,7 +213,7 @@ mod tests {
     fn a_poll_target_needs_both_halves_of_the_endpoint() {
         let shared = GuardShared::new(GuardEndpoint::default());
         assert_eq!(shared.poll_target(), None, "nothing cached, no target");
-        shared.learn_endpoint("http://a:3210", "aa:bb:cc:dd:ee:ff");
+        shared.learn_endpoint("http://a:3210", "aa:bb:cc:dd:ee:ff", None);
         assert_eq!(
             shared.poll_target(),
             Some(("http://a:3210".to_owned(), "aa:bb:cc:dd:ee:ff".to_owned()))

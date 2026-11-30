@@ -71,10 +71,14 @@ impl Drop for ClientProcess {
 pub const CLIENT_EXE: &str = "openpiso-client.exe";
 
 /// Pure seam: the Client path implied by the directory the Guard runs from.
-///
-/// Tauri places configured resources under `$INSTDIR\resources`, while the
-/// Client executable is installed at `$INSTDIR`.
 pub fn client_path_in(guard_dir: &Path) -> PathBuf {
+    install_dir_of(guard_dir).join(CLIENT_EXE)
+}
+
+/// The install directory implied by the directory the Guard runs from. Tauri
+/// places configured resources under `$INSTDIR\resources`, while the Client
+/// executable is installed at `$INSTDIR`.
+fn install_dir_of(guard_dir: &Path) -> PathBuf {
     let mut install_dir = guard_dir.to_path_buf();
     if install_dir
         .file_name()
@@ -82,7 +86,16 @@ pub fn client_path_in(guard_dir: &Path) -> PathBuf {
     {
         install_dir.pop();
     }
-    install_dir.join(CLIENT_EXE)
+    install_dir
+}
+
+/// The install directory of the running Guard (`$INSTDIR`).
+pub fn install_dir() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let guard_dir = exe
+        .parent()
+        .ok_or_else(|| "Guard executable has no parent directory".to_owned())?;
+    Ok(install_dir_of(guard_dir))
 }
 
 /// The installed Client path, verified to exist.
@@ -90,12 +103,7 @@ pub fn client_path_in(guard_dir: &Path) -> PathBuf {
 /// Both relaunch and pipe-client validation go through here, so they can never
 /// disagree about which image is the Client.
 pub fn resolve_client_path() -> Result<PathBuf, String> {
-    let guard_dir = std::env::current_exe()
-        .map_err(|error| error.to_string())?
-        .parent()
-        .map(PathBuf::from)
-        .ok_or_else(|| "Guard executable has no parent directory".to_owned())?;
-    let client_path = client_path_in(&guard_dir);
+    let client_path = install_dir()?.join(CLIENT_EXE);
     if !client_path.is_file() {
         return Err(format!(
             "Client executable not found at {}",
@@ -118,6 +126,36 @@ pub struct TamperKillArgs {
 /// On non-Windows or debug builds, logs and returns `Ok` without launching.
 #[cfg(all(windows, not(debug_assertions)))]
 pub fn relaunch(report: Option<TamperKillArgs>) -> Result<ClientProcess, String> {
+    let client_path = resolve_client_path()?;
+    let command_line = match report {
+        Some(TamperKillArgs {
+            kill_timestamp_unix_ms,
+            attempt_count,
+        }) => format!(
+            "\"{}\" --openpiso-tamper-kill {} {}",
+            client_path.display(),
+            kill_timestamp_unix_ms,
+            attempt_count.max(1),
+        ),
+        // A level-triggered relaunch (ADR-0077) saw an absent Client, not
+        // a death. It must not hand the Client a report to file, or the
+        // Admin would record a Tamper Kill nobody committed.
+        None => format!("\"{}\"", client_path.display()),
+    };
+    launch_in_user_session(&client_path, &command_line)
+}
+
+/// Start `exe_path` with `command_line` as the user attached to the active
+/// console, in the default interactive desktop. The child is not tied to this
+/// service: it keeps running if the service stops. Relaunch and the Update
+/// Cover (ADR-0094) both start their process here.
+///
+/// On non-Windows or debug builds, logs and returns `Ok` without launching.
+#[cfg(all(windows, not(debug_assertions)))]
+pub fn launch_in_user_session(
+    exe_path: &Path,
+    command_line: &str,
+) -> Result<ClientProcess, String> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
@@ -241,16 +279,15 @@ pub fn relaunch(report: Option<TamperKillArgs>) -> Result<ClientProcess, String>
         fn DestroyEnvironmentBlock(lpEnvironment: LPVOID) -> BOOL;
     }
 
-    let client_path = resolve_client_path()?;
-    let wide_path: Vec<u16> = client_path
+    let wide_path: Vec<u16> = exe_path
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let client_dir = client_path
+    let exe_dir = exe_path
         .parent()
-        .ok_or_else(|| "Client executable has no parent directory".to_owned())?;
-    let wide_client_dir: Vec<u16> = client_dir
+        .ok_or_else(|| "executable has no parent directory".to_owned())?;
+    let wide_client_dir: Vec<u16> = exe_dir
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
@@ -294,21 +331,6 @@ pub fn relaunch(report: Option<TamperKillArgs>) -> Result<ClientProcess, String>
             return Err(format!("CreateEnvironmentBlock failed: {error}"));
         }
 
-        let command_line = match report {
-            Some(TamperKillArgs {
-                kill_timestamp_unix_ms,
-                attempt_count,
-            }) => format!(
-                "\"{}\" --openpiso-tamper-kill {} {}",
-                client_path.display(),
-                kill_timestamp_unix_ms,
-                attempt_count.max(1),
-            ),
-            // A level-triggered relaunch (ADR-0077) saw an absent Client, not
-            // a death. It must not hand the Client a report to file, or the
-            // Admin would record a Tamper Kill nobody committed.
-            None => format!("\"{}\"", client_path.display()),
-        };
         let mut command_line: Vec<u16> = command_line
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -377,6 +399,18 @@ pub fn relaunch(report: Option<TamperKillArgs>) -> Result<ClientProcess, String>
             })
         }
     }
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+pub fn launch_in_user_session(
+    _exe_path: &Path,
+    _command_line: &str,
+) -> Result<ClientProcess, String> {
+    tracing::info!(
+        target: "openpiso_client_guard::relauncher",
+        "launch suppressed (debug or non-Windows build)"
+    );
+    Ok(ClientProcess { process_id: 0 })
 }
 
 #[cfg(not(all(windows, not(debug_assertions))))]

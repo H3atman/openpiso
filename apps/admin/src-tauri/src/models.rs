@@ -268,7 +268,30 @@ pub struct Pc {
     /// Signed Admin receipt time minus the Client's reported Unix time. A
     /// positive value means the Client clock is behind the Admin clock.
     pub clock_difference_ms: Option<i64>,
+    /// The Client version this PC last reported in a Heartbeat (ADR-0094);
+    /// `None` until it reports one.
+    pub client_version: Option<String>,
+    /// Whether that version differs from this Admin's. A differing PC stays
+    /// rentable; this is a mark for the Owner, never a gate.
+    pub client_version_differs: bool,
+    /// Whether this PC's Guard reported that its last Client Update to this
+    /// Admin's version failed. Shown only while the version still differs.
+    pub client_update_failed: bool,
 }
+
+/// One `pcs` row as the PC reads select it: id, name, status,
+/// remaining_seconds, last_seen_at, clock_difference_ms, client_version,
+/// client_update_failed_version.
+pub type PcRow = (
+    String,
+    String,
+    String,
+    i64,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PcSettings {
@@ -310,21 +333,39 @@ pub struct PcRegisterInput {
     pub registered_ip: Option<String>,
 }
 
-impl From<(String, String, String, i64, Option<String>, Option<i64>)> for Pc {
-    fn from(value: (String, String, String, i64, Option<String>, Option<i64>)) -> Self {
+impl From<PcRow> for Pc {
+    fn from(value: PcRow) -> Self {
+        let (
+            id,
+            name,
+            status,
+            remaining_seconds,
+            last_seen_at,
+            clock_difference_ms,
+            client_version,
+            client_update_failed_version,
+        ) = value;
+        let client_version_differs = client_version
+            .as_deref()
+            .is_some_and(|version| version != env!("CARGO_PKG_VERSION"));
+        let client_update_failed = client_version_differs
+            && client_update_failed_version.as_deref() == Some(env!("CARGO_PKG_VERSION"));
         Self {
-            id: value.0,
-            name: value.1,
-            status: value.2,
-            remaining_seconds: value.3,
-            guest_remaining_seconds: value.3,
+            id,
+            name,
+            status,
+            remaining_seconds,
+            guest_remaining_seconds: remaining_seconds,
             timer_mode: TimerMode::Guest,
             active_session: None,
             shop_status: None,
             power_state: PowerState::Active,
             shutdown_grace_seconds: crate::db::DEFAULT_SHUTDOWN_GRACE_SECONDS,
-            last_seen_at: value.4,
-            clock_difference_ms: value.5,
+            last_seen_at,
+            clock_difference_ms,
+            client_version,
+            client_version_differs,
+            client_update_failed,
         }
     }
 }
@@ -1094,6 +1135,11 @@ pub struct GuardStateInput {
     /// PC identity comes from the MAC header, never from here.
     #[serde(default)]
     pub forwarded: Option<GuardForwardedLines>,
+    /// The version at which the Guard's last Client Update failed or left
+    /// the Client on another version (ADR-0094). Absent once the Client
+    /// reaches the version it was named, and from Guards older than this field.
+    #[serde(default)]
+    pub client_update_failed_version: Option<String>,
 }
 
 /// The wire form of the batch one Guard Poll carries. The body carries only
@@ -1115,6 +1161,10 @@ pub struct GuardStateResponse {
     pub decided_at: Option<String>,
     /// Seconds the Guard should wait before polling again.
     pub poll_interval_secs: u64,
+    /// The Client version this PC should run (ADR-0094). Present only while
+    /// the Admin carries a Client and the PC has no session of any kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

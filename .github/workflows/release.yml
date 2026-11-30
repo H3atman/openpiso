@@ -69,6 +69,25 @@ jobs:
       - name: Build bundled web admin
         run: bun run build:web-admin
 
+      # The Client is built first: the Admin installer carries it (ADR-0094).
+      # Its Guard compiles in the Admin's updater public key; the staging step
+      # below refuses the test-only OPENPISO_UPDATE_PUBKEY override.
+      - name: Build Client NSIS installer with Guard service
+        uses: tauri-apps/tauri-action@v0
+        with:
+          projectPath: apps/client
+          tauriScript: bun tauri
+          args: --target x86_64-pc-windows-msvc --bundles nsis
+
+      # Checks the bundled Guard carries the Admin's updater public key, signs
+      # the Client installer with the Admin's updater key, and verifies the
+      # signature against that public key before bundling.
+      - name: Stage the signed Client payload for the Admin installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: bun run scripts/stage-client-payload.ts "$BUNDLE_DIR/OpenPiso Client_${RELEASE_TAG#v}_x64-setup.exe" target/release/client-guard.exe dist/client-update
+
       # No release inputs: tauri-action builds/signs only; publication is explicit below.
       - name: Build signed Admin NSIS installer
         uses: tauri-apps/tauri-action@v0
@@ -81,15 +100,8 @@ jobs:
           projectPath: apps/admin
           # Default is `npm run tauri`; Admin has no `tauri` script, so run the CLI bin via Bun.
           tauriScript: bun tauri
-          args: --target x86_64-pc-windows-msvc --bundles nsis
-
-      # Client is manual-install only: no updater artifacts or signing environment.
-      - name: Build Client NSIS installer with Guard service
-        uses: tauri-apps/tauri-action@v0
-        with:
-          projectPath: apps/client
-          tauriScript: bun tauri
-          args: --target x86_64-pc-windows-msvc --bundles nsis
+          # Adds dist/client-update/ as the installed client-update/ folder.
+          args: --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.client-update.conf.json
 
       - name: Compose release notes and per-release manifests
         run: bun run scripts/prepare-release.ts prepare "$RELEASE_TAG" "$PREVIOUS_METADATA" "$BUNDLE_DIR" release/publish --repository "$RELEASE_REPOSITORY"
