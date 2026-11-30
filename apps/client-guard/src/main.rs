@@ -344,6 +344,11 @@ const POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a failed Client Update waits before the next attempt (ADR-0094).
 const UPDATE_RETRY_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 
+/// A Guard that starts this soon after a Client Update attempt was started by
+/// its installer, which leaves the Client stopped. Matches the Update Cover's
+/// own limit: past it the cover is gone and the attempt is not this start's.
+const UPDATE_RELAUNCH_WINDOW: Duration = Duration::from_secs(120);
+
 /// One poll round against the cached endpoint (ADR-0077): the Guard's facts
 /// and, riding the same request, at most one bounded batch of Forwarded
 /// Diagnostics (ADR-0078). The Guard gains no second network call.
@@ -524,6 +529,10 @@ fn run_guard_loop() {
     // and the endpoint the Client will report. Both halves are optional at
     // startup — a Guard with no cached endpoint still relaunches Clients.
     let shared = Arc::new(GuardShared::new(endpoint::load()));
+    // Read before the poll thread can start another attempt. Nothing else
+    // starts the Client the installer stopped, so the first level check runs
+    // at once instead of after LEVEL_CHECK_INTERVAL (ADR-0094).
+    let mut relaunch_after_update = client_update::attempted_within(UPDATE_RELAUNCH_WINDOW);
     spawn_poll_thread(Arc::clone(&shared));
 
     let mut arm_state = arming::ArmState::initial();
@@ -544,7 +553,11 @@ fn run_guard_loop() {
 
         let wait = next_relaunch
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or(Duration::from_secs(1));
+            .unwrap_or(if relaunch_after_update {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(1)
+            });
 
         match events_rx.recv_timeout(wait) {
             Ok(pipe::PipeEvent::ClientConnected { process_id }) => {
@@ -725,7 +738,10 @@ fn run_guard_loop() {
                 // Level-triggered relaunch (ADR-0077). The edge trigger below
                 // still owns every death it sees; this only catches the Client
                 // that never connected, which produces no disconnect at all.
-                if Instant::now().duration_since(last_level_check) >= relaunch::LEVEL_CHECK_INTERVAL
+                let after_update = std::mem::take(&mut relaunch_after_update);
+                if after_update
+                    || Instant::now().duration_since(last_level_check)
+                        >= relaunch::LEVEL_CHECK_INTERVAL
                 {
                     last_level_check = Instant::now();
                     let relaunch_in_flight = next_relaunch.is_some()
@@ -739,10 +755,17 @@ fn run_guard_loop() {
                         let (process_state, status_error) =
                             tracked_process_state(&mut relaunched_client);
                         if relaunch::should_attempt_relaunch(process_state) {
-                            info!(
-                                target: "openpiso_client_guard",
-                                "no Client holds the pipe; relaunching on the level check"
-                            );
+                            if after_update {
+                                info!(
+                                    target: "openpiso_client_guard::update",
+                                    "Client Update: relaunching the Client at once"
+                                );
+                            } else {
+                                info!(
+                                    target: "openpiso_client_guard",
+                                    "no Client holds the pipe; relaunching on the level check"
+                                );
+                            }
                             shared.record_relaunch_attempt();
                             match relauncher::relaunch(None) {
                                 Ok(process) => relaunched_client = Some(process),

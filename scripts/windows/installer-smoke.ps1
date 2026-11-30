@@ -449,6 +449,23 @@ try {
         Restart-GuardAndClient "update"
         $logBefore = @(Get-GuardLogLines).Count
 
+        # PC Monitoring and Client Recovery Escalation at their strictest (the
+        # 30 s minimum delay), so an update that looks like a lost Client is
+        # caught (#74). Turned on only now, so the bad-payload restarts above
+        # are not counted. The PIN stays in memory only.
+        try {
+            $monitoringBody = @{ enabled = $true; current_pin = $pin } | ConvertTo-Json -Compress
+            $null = Invoke-RestMethod -Method Put -Uri "$webAdmin/pc-monitoring/enabled" -Body $monitoringBody -ContentType "application/json" `
+                -Headers $approveHeaders -WebSession $web -UseBasicParsing -TimeoutSec 10
+            $escalationBody = @{ enabled = $true; delay_secs = 30; current_pin = $pin } | ConvertTo-Json -Compress
+            $escalation = Invoke-RestMethod -Method Put -Uri "$webAdmin/pc-monitoring/escalation" -Body $escalationBody -ContentType "application/json" `
+                -Headers $approveHeaders -WebSession $web -UseBasicParsing -TimeoutSec 10
+            Add-Check "update_monitoring_armed" ($escalation.enabled -eq $true -and $escalation.delay_secs -eq 30) "PC Monitoring on; escalation enabled = $($escalation.enabled), delay $($escalation.delay_secs) s"
+        } catch {
+            if ($failed) { throw }
+            Add-Check "update_monitoring_armed" $false "PUT /web-admin/pc-monitoring/{enabled,escalation}: $($_.Exception.Message)"
+        }
+
         # The Admin serves the current Client, signed with the throwaway key.
         $payloadInstaller = Join-Path $payloadDir "client-setup.exe"
         Set-Payload $signedInstaller "$signedInstaller.sig"
@@ -559,6 +576,36 @@ try {
         }
         Add-Check "update_no_tamper_kill" (-not ($updateLines | Where-Object { $_ -match "Tamper Kill detected" })) "no Tamper Kill in the Guard log during the update"
         Add-Check "update_new_guard_started" (@($updateLines | Where-Object { $_ -match "Client Guard starting" }).Count -ge 1) "a Guard started after the installer ran"
+
+        # Time without a Client (#74): the old Guard stopping it to the new
+        # Client connecting to the new Guard, from the Guard's own timestamps.
+        $events = @($newLog | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } | Where-Object { $_ })
+        $stoppedAt = $events | Where-Object { $_.message -eq "Client Update: stopping the Client" } | Select-Object -First 1
+        $afterStop = @($events | Where-Object { $stoppedAt -and [datetime]$_.timestamp -gt [datetime]$stoppedAt.timestamp })
+        $connectedAt = $afterStop | Where-Object { $_.message -eq "Client liveness established" } | Select-Object -First 1
+        if ($connectedAt) {
+            $updateEvidence.client_down_seconds = [math]::Round(([datetime]$connectedAt.timestamp - [datetime]$stoppedAt.timestamp).TotalSeconds, 1)
+        }
+        Add-Check "update_client_down_measured" ($null -ne $updateEvidence.client_down_seconds) "'stopping the Client' -> 'Client liveness established': $($updateEvidence.client_down_seconds) s"
+        # The new Guard relaunches at once rather than on its 15 s level check.
+        $relaunchMessages = @($afterStop | Where-Object { $_.message -match "relaunch" } | ForEach-Object { $_.message })
+        Add-Check "update_relaunched_at_once" (($relaunchMessages -contains "Client Update: relaunching the Client at once") -and -not ($relaunchMessages -match "level check")) "relaunch lines after the stop: $($relaunchMessages -join '; ')"
+
+        # The update raised no Client Reachability Mismatch and no Escalated
+        # Power Off. Meaningful only while the Admin can ping this PC.
+        try {
+            $hostCheck = Invoke-RestMethod -Method Post -Uri "$webAdmin/pc-monitoring/check/$($approved.id)" -Headers $approveHeaders `
+                -WebSession $web -UseBasicParsing -TimeoutSec 10
+            $updateEvidence.host_reachability_after = "$($hostCheck.host_reachability.state)"
+            Add-Check "update_host_reachable" ($updateEvidence.host_reachability_after -eq "reachable") "Host Reachability $($updateEvidence.host_reachability_after)"
+            $eventTypes = @(Invoke-RestMethod -Uri "$webAdmin/audit/event-types" -WebSession $web -UseBasicParsing -TimeoutSec 10)
+            $updateEvidence.audit_event_types = $eventTypes
+            Add-Check "update_no_reachability_mismatch" (-not ($eventTypes -contains "pc_monitoring_incident_opened")) "audit event types: $($eventTypes -join ', ')"
+            Add-Check "update_no_escalated_power_off" (-not ($eventTypes -contains "pc_escalated_power_off")) "no pc_escalated_power_off in the Audit Log"
+        } catch {
+            if ($failed) { throw }
+            Add-Check "update_monitoring_read" $false "PC Monitoring check or audit read: $($_.Exception.Message)"
+        }
 
         # The installer and cover ran from the staging folder, and the staged
         # installer is byte for byte the signed payload the Admin served.
