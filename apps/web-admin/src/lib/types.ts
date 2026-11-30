@@ -13,6 +13,11 @@ export interface Pc {
   last_seen_at: string | null;
   /** Admin receipt time minus the latest Client clock reading. */
   clock_difference_ms?: number | null;
+  /** The Client version this PC last reported; null until it reports one. */
+  client_version: string | null;
+  /** The Admin's verdict that this Client differs from its own version.
+   *  A mark only: the PC stays rentable (ADR-0094). */
+  client_version_differs: boolean;
 }
 
 /** Outcome of an Owner Sign-Out. `signed_out: false` means the session had

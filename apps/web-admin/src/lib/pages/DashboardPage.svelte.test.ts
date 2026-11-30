@@ -44,6 +44,8 @@ const dashboard: DashboardSnapshot = {
       active_session: null,
       last_seen_at: "2026-08-10 12:00:00",
       clock_difference_ms: 61_000,
+      client_version: null,
+      client_version_differs: false,
     },
     {
       id: "pc-02",
@@ -57,6 +59,8 @@ const dashboard: DashboardSnapshot = {
       active_session: null,
       last_seen_at: "2026-08-10 12:00:00",
       clock_difference_ms: 60_000,
+      client_version: null,
+      client_version_differs: false,
     },
   ],
   recent_transactions: [],

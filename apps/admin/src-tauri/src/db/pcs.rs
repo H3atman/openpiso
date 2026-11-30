@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::{
     audit::{self, NewAuditEvent},
     errors::{AppError, AppResult},
-    models::{ManualAdjustment, ManualAdjustmentInput, Pc, PcSettings, PcSettingsInput},
+    models::{ManualAdjustment, ManualAdjustmentInput, Pc, PcRow, PcSettings, PcSettingsInput},
     pc_identity,
 };
 
@@ -123,17 +123,16 @@ pub async fn create_manual_adjustment(
 
 pub async fn pcs(pool: &SqlitePool) -> AppResult<Vec<Pc>> {
     let shutdown_grace = super::settings::shutdown_grace_seconds(pool).await?;
-    let mut pcs: Vec<Pc> =
-        sqlx::query_as::<_, (String, String, String, i64, Option<String>, Option<i64>)>(
-            "SELECT id, name, status, remaining_seconds, last_seen_at,
-                clock_difference_ms
+    let mut pcs: Vec<Pc> = sqlx::query_as::<_, PcRow>(
+        "SELECT id, name, status, remaining_seconds, last_seen_at,
+                clock_difference_ms, client_version
          FROM pcs WHERE visible = 1 ORDER BY name",
-        )
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .map(Pc::from)
-        .collect();
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(Pc::from)
+    .collect();
     super::settings::apply_shutdown_grace(&mut pcs, shutdown_grace);
     Ok(pcs)
 }
@@ -595,14 +594,14 @@ pub(crate) async fn heartbeat_by_identity_in_transaction(
     mac: Option<&str>,
     source_ip: &str,
     hostname: &str,
-    client_version: &str,
+    client_version: Option<&str>,
     clock_difference_ms: Option<i64>,
     guard_coverage: GuardCoverageWrite<'_>,
 ) -> AppResult<Option<IdentityHeartbeatMutation>> {
     if hostname.trim().is_empty() {
         return Err(AppError::InvalidInput("hostname is required".to_owned()));
     }
-    if client_version.trim().is_empty() {
+    if client_version.is_some_and(|version| version.trim().is_empty()) {
         return Err(AppError::InvalidInput(
             "client version is required".to_owned(),
         ));
@@ -630,11 +629,14 @@ pub(crate) async fn heartbeat_by_identity_in_transaction(
          SET status = CASE WHEN remaining_seconds > 0 THEN 'in_use' ELSE 'online' END,
              last_seen_at = CURRENT_TIMESTAMP,
              clock_difference_ms = COALESCE(?, clock_difference_ms),
+             client_version = COALESCE(?, client_version),
              last_guard_coverage = {guard_assignment},
              updated_at = CURRENT_TIMESTAMP
          WHERE id = ?"
     );
-    let mut update = sqlx::query(&sql).bind(clock_difference_ms);
+    let mut update = sqlx::query(&sql)
+        .bind(clock_difference_ms)
+        .bind(client_version.map(str::trim));
     match guard_coverage {
         GuardCoverageWrite::Report(value) => {
             update = update.bind(Some(value));
@@ -652,14 +654,14 @@ pub(crate) async fn heartbeat_by_identity_in_transaction(
     Ok(Some(IdentityHeartbeatMutation { pc_id }))
 }
 
-/// Heartbeat that resolves identity by `(mac, source_ip)` and returns only
-/// the authoritative PC for callers that do not need the previous heartbeat.
+/// Admin-side keepalive that resolves identity by `(mac, source_ip)` and
+/// returns only the authoritative PC. It carries no Client report, so the
+/// stored Client version and Guard Coverage are left as they are.
 pub async fn heartbeat_by_identity(
     pool: &SqlitePool,
     mac: Option<&str>,
     source_ip: &str,
     hostname: &str,
-    client_version: &str,
 ) -> AppResult<Option<Pc>> {
     let mut transaction = super::begin_immediate(pool).await?;
     let Some(heartbeat) = heartbeat_by_identity_in_transaction(
@@ -667,7 +669,7 @@ pub async fn heartbeat_by_identity(
         mac,
         source_ip,
         hostname,
-        client_version,
+        None,
         None,
         GuardCoverageWrite::Leave,
     )
@@ -742,9 +744,9 @@ pub async fn disconnect_pc(pool: &SqlitePool, pc_id: &str) -> AppResult<Pc> {
 
 pub async fn pc(pool: &SqlitePool, pc_id: &str) -> AppResult<Pc> {
     let shutdown_grace = super::settings::shutdown_grace_seconds(pool).await?;
-    let mut pc = sqlx::query_as::<_, (String, String, String, i64, Option<String>, Option<i64>)>(
+    let mut pc = sqlx::query_as::<_, PcRow>(
         "SELECT id, name, status, remaining_seconds, last_seen_at,
-                clock_difference_ms
+                clock_difference_ms, client_version
          FROM pcs WHERE id = ?",
     )
     .bind(pc_id)
@@ -876,9 +878,8 @@ pub async fn tick_pcs(pool: &SqlitePool) -> AppResult<Vec<Pc>> {
 
 pub async fn tick_guest_pcs(pool: &SqlitePool, active_pc_ids: &[String]) -> AppResult<Vec<Pc>> {
     let mut transaction = super::begin_immediate(pool).await?;
-    let mut changed =
-        sqlx::query_as::<_, (String, String, String, i64, Option<String>, Option<i64>)>(
-            "UPDATE pcs
+    let mut changed = sqlx::query_as::<_, PcRow>(
+        "UPDATE pcs
          SET status = 'offline', updated_at = CURRENT_TIMESTAMP
          WHERE status IN ('online', 'in_use')
            AND (
@@ -886,12 +887,12 @@ pub async fn tick_guest_pcs(pool: &SqlitePool, active_pc_ids: &[String]) -> AppR
              OR datetime(last_seen_at) < datetime('now', ?)
            )
          RETURNING id, name, status, remaining_seconds, last_seen_at,
-                   clock_difference_ms",
-        )
-        .bind(heartbeat_stale_modifier())
-        .fetch_all(&mut *transaction)
-        .await?;
-    for (id, _, _, _, _, _) in &changed {
+                   clock_difference_ms, client_version",
+    )
+    .bind(heartbeat_stale_modifier())
+    .fetch_all(&mut *transaction)
+    .await?;
+    for (id, ..) in &changed {
         append_reachability_event(&mut transaction, "pc_went_offline", id, "stale_heartbeat")
             .await?;
     }
@@ -912,10 +913,10 @@ pub async fn tick_guest_pcs(pool: &SqlitePool, active_pc_ids: &[String]) -> AppR
         separated.push_unseparated(")");
     }
     query.push(
-        " RETURNING id, name, status, remaining_seconds, last_seen_at,\n                  clock_difference_ms",
+        " RETURNING id, name, status, remaining_seconds, last_seen_at,\n                  clock_difference_ms, client_version",
     );
     let ticked = query
-        .build_query_as::<(String, String, String, i64, Option<String>, Option<i64>)>()
+        .build_query_as::<PcRow>()
         .fetch_all(&mut *transaction)
         .await?;
     changed.extend(ticked);
