@@ -287,7 +287,7 @@ pub fn run() {
             let server_account_login_throttle = account_login_throttle.clone();
             let server_guards = guards.clone();
             let server_diagnostic_requests = diagnostic_requests.clone();
-            // Screen Monitoring (ADR-0093): the `:3210` capture socket and the
+            // Screen Monitoring (ADR-0094): the `:3210` capture socket and the
             // `:8080` viewer socket share one in-memory hub.
             let screen_feeds = screen_monitoring::ScreenFeeds::default();
             let server_screen_feeds = screen_feeds.clone();

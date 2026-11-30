@@ -30,6 +30,7 @@
   import UsersIcon from "@lucide/svelte/icons/users";
   import ArchiveIcon from "@lucide/svelte/icons/archive";
   import BellIcon from "@lucide/svelte/icons/bell";
+  import StoreIcon from "@lucide/svelte/icons/store";
   import NotificationBanner from "$lib/components/NotificationBanner.svelte";
   import type { NotificationItem } from "$lib/types";
 
@@ -40,6 +41,7 @@
   const ScreensPage = lazy(() => import("$lib/pages/ScreensPage.svelte"));
   const SettingsPage = lazy(() => import("$lib/pages/SettingsPage.svelte"));
   const VouchersPage = lazy(() => import("$lib/pages/VouchersPage.svelte"));
+  const ResellersPage = lazy(() => import("$lib/pages/ResellersPage.svelte"));
   const AdjustmentsPage = lazy(() => import("$lib/pages/AdjustmentsPage.svelte"));
   const TransfersPage = lazy(() => import("$lib/pages/TransfersPage.svelte"));
   const ReportsPage = lazy(() => import("$lib/pages/ReportsPage.svelte"));
@@ -76,6 +78,7 @@
     { id: "/admin/dashboard", title: "Dashboard", icon: LayoutDashboardIcon },
     { id: "/admin/screens", title: "Screens", icon: MonitorIcon },
     { id: "/admin/vouchers", title: "Vouchers", icon: TicketIcon, group: "Money" },
+    { id: "/admin/resellers", title: "Resellers", icon: StoreIcon, group: "Money" },
     {
       id: "/admin/adjustments",
       title: "Adjustments",
@@ -351,6 +354,10 @@
           {/await}
         {:else if router.route.page === "vouchers"}
           {#await VouchersPage() then { default: Page }}
+            <Page />
+          {/await}
+        {:else if router.route.page === "resellers"}
+          {#await ResellersPage() then { default: Page }}
             <Page />
           {/await}
         {:else if router.route.page === "adjustments"}

@@ -1,4 +1,4 @@
-//! Screen Monitoring relay (ADR-0093), thin slice (#53).
+//! Screen Monitoring relay (ADR-0094), thin slice (#53).
 //!
 //! A Client holds one capture socket on `:3210` and is told `grid` while any
 //! viewer is watching and `off` otherwise; it sends Screen Frames up as binary

@@ -29,6 +29,7 @@
     AdminSettings,
     EconomySettings,
     RenderResult,
+    Reseller,
     Voucher,
     VoucherBatchDetail,
     VoucherBatchSummary,
@@ -151,6 +152,11 @@
   let batchPoints = $state("0");
   let batchPointsAuto = $state(true);
   let batchCashAmountPesos = $state("0");
+  // Reseller (ADR-0093): "" means no Reseller; the price is ignored then.
+  let batchResellerId = $state("");
+  let batchResellerPricePesos = $state("");
+  /** Active Resellers only: archived ones cannot take a new batch. */
+  let activeResellers = $state<Reseller[]>([]);
   let expiresAt = $state("");
   let batchBusy = $state(false);
 
@@ -256,6 +262,7 @@
       api.getVoucherTemplate(),
       api.getSettings(),
       api.getEconomySettings(),
+      api.listResellers(),
     ]);
     if (results[0].status === "fulfilled") {
       vouchers = results[0].value;
@@ -289,6 +296,8 @@
       voucherPointsAuto = false;
       batchPointsAuto = false;
     }
+    if (results[6].status === "fulfilled")
+      activeResellers = results[6].value.filter((reseller) => reseller.archived_at === null);
     const failure = results
       .slice(2)
       .find((result) => result.status === "rejected");
@@ -520,6 +529,22 @@
       );
       return;
     }
+    const resellerPriceCents = batchResellerId
+      ? parsePesosToCents(batchResellerPricePesos)
+      : null;
+    if (
+      batchResellerId &&
+      (resellerPriceCents === null ||
+        resellerPriceCents <= 0 ||
+        resellerPriceCents > cashAmountCents)
+    ) {
+      reportActionFailure(
+        "create",
+        "Voucher Batch",
+        new Error("Reseller Price must be more than ₱0 and at most the Face Value"),
+      );
+      return;
+    }
 
     batchBusy = true;
     try {
@@ -531,6 +556,8 @@
         points_value_centi: pointsValueCenti,
         cash_amount_cents: cashAmountCents,
         expires_at: expiry?.toISOString() ?? null,
+        reseller_id: batchResellerId || null,
+        reseller_price_cents: resellerPriceCents,
       });
       await load();
       await openBatch(created.id);
@@ -1316,7 +1343,7 @@
           bind:seconds={batchSeconds}
         />
         <div class="min-w-0">
-          <label class="mb-1.5 block text-sm font-medium" for="batch-cash">Cash per card (₱)</label>
+          <label class="mb-1.5 block text-sm font-medium" for="batch-cash">Face Value per card (₱)</label>
           <Input
             id="batch-cash"
             required
@@ -1364,6 +1391,44 @@
             {:else}
               Auto points unavailable; enter a custom value.
             {/if}
+          </p>
+        </div>
+        <div class="min-w-0">
+          <label class="mb-1.5 block text-sm font-medium" for="batch-reseller">Reseller</label>
+          <select
+            id="batch-reseller"
+            class={SELECT_CLASS}
+            aria-describedby="batch-reseller-hint"
+            bind:value={batchResellerId}
+          >
+            <option value="">None</option>
+            {#each activeResellers as reseller (reseller.id)}
+              <option value={reseller.id}>{reseller.name}</option>
+            {/each}
+          </select>
+          <p id="batch-reseller-hint" class="mt-1.5 text-xs text-muted-foreground">
+            Optional; fixed once generated
+          </p>
+        </div>
+        <div class="min-w-0">
+          <label class="mb-1.5 block text-sm font-medium" for="batch-reseller-price"
+            >Reseller Price per card (₱)</label
+          >
+          <Input
+            id="batch-reseller-price"
+            type="text"
+            inputmode="decimal"
+            placeholder="0.00"
+            class="tabular-nums"
+            aria-describedby="batch-reseller-price-hint"
+            required={batchResellerId !== ""}
+            disabled={batchResellerId === ""}
+            bind:value={batchResellerPricePesos}
+          />
+          <p id="batch-reseller-price-hint" class="mt-1.5 text-xs text-muted-foreground">
+            {batchResellerId
+              ? "Added to Voucher Sales per redeemed card; at most the Face Value"
+              : "Choose a Reseller first"}
           </p>
         </div>
       </div>
@@ -1434,6 +1499,10 @@
                     <span>{formatPoints(batch.points_value_centi)} pts</span>
                     <span aria-hidden="true">·</span>
                     <span>{batch.kind === "sold" ? formatMoney(batch.cash_amount_cents) : "Promo"}</span>
+                    {#if batch.reseller_name && batch.reseller_price_cents !== null}
+                      <span aria-hidden="true">·</span>
+                      <span>{batch.reseller_name} · {formatMoney(batch.reseller_price_cents)}</span>
+                    {/if}
                     <span aria-hidden="true">·</span>
                     <span>{formatDate(batch.created_at)}</span>
                     {#if batch.voided_at}
@@ -1528,12 +1597,19 @@
                   <dd class="text-xs text-muted-foreground tabular-nums">{formatPoints(detail.points_value_centi)} pts</dd>
                 </div>
                 <div class="rounded-md bg-muted/60 px-3 py-2.5">
-                  <dt class="text-xs text-muted-foreground">Price per card</dt>
+                  <dt class="text-xs text-muted-foreground">Face Value per card</dt>
                   <dd class="mt-0.5 font-semibold tabular-nums">
                     {detail.kind === "sold" ? formatMoney(detail.cash_amount_cents) : "Promo"}
                   </dd>
                   <dd class="text-xs text-muted-foreground">{detail.kind === "sold" ? "Sold" : "No cash collected"}</dd>
                 </div>
+                {#if detail.reseller_name && detail.reseller_price_cents !== null}
+                  <div class="rounded-md bg-muted/60 px-3 py-2.5">
+                    <dt class="text-xs text-muted-foreground">Reseller Price per card</dt>
+                    <dd class="mt-0.5 font-semibold tabular-nums">{formatMoney(detail.reseller_price_cents)}</dd>
+                    <dd class="text-xs break-words text-muted-foreground">{detail.reseller_name}</dd>
+                  </div>
+                {/if}
                 <div class="rounded-md bg-muted/60 px-3 py-2.5">
                   <dt class="text-xs text-muted-foreground">Expires</dt>
                   <dd class="mt-0.5 font-semibold tabular-nums">

@@ -28,7 +28,7 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
-# Screen Monitoring (ADR-0093): the outbound capture socket and the JPEG
+# Screen Monitoring (ADR-0094): the outbound capture socket and the JPEG
 # encoder for Screen Frames. Same tungstenite version axum's `ws` brings.
 tokio-tungstenite = "0.29"
 jpeg-encoder = "0.7"

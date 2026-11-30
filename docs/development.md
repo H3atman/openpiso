@@ -27,6 +27,10 @@ workspace clippy, and `cargo test --workspace`. Run `cargo fmt --all` to fix for
 Clippy denies `unwrap()`/`expect()` outside tests (`clippy.toml`); test-only
 helper modules opt out with a scoped `#![allow]`.
 
+Real-Admin feature scripts live in `scripts/verify/` (Linux only):
+`openpiso-run.sh run -- bash <script>` runs one, `openpiso-run.sh all` runs every one.
+`scripts/verify/FEATURES.md` maps each area to its script.
+
 The Web Admin build runs before clippy because the Admin's Tauri build script
 requires `apps/web-admin/dist` (a bundle resource). The Client's build script
 likewise requires `target/release/client-guard.exe`; off Windows, where the

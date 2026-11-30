@@ -1,5 +1,5 @@
 <script lang="ts">
-  // Screen Monitoring (ADR-0093), thin slice: one socket carries every PC's
+  // Screen Monitoring (ADR-0094), thin slice: one socket carries every PC's
   // Screen Frames as `[id length: u8][PC id][JPEG]`; each PC's newest frame is
   // shown as an image. Watching lasts while this page is mounted.
   import { onMount } from "svelte";

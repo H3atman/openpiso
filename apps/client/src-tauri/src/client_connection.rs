@@ -210,7 +210,7 @@ pub async fn run(shared: Arc<SharedState>, app: AppHandle) {
         // same reason: it answers the owner's ask off the Heartbeat path, on
         // its own connection and cadence.
         crate::diagnostic_request::run(Arc::clone(&shared), boot_mac.clone()),
-        // Screen Monitoring (ADR-0093): its own outbound socket, so capture
+        // Screen Monitoring (ADR-0094): its own outbound socket, so capture
         // never shares the Heartbeat's authority path.
         crate::screen_capture::run(Arc::clone(&shared), boot_mac),
         run_local_countdown(shared.clone(), app.clone()),

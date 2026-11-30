@@ -24,6 +24,7 @@ const topLevelPages = [
   "dashboard",
   "screens",
   "vouchers",
+  "resellers",
   "adjustments",
   "transfers",
   "accounts",

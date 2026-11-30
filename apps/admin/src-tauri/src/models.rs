@@ -755,62 +755,40 @@ pub struct VoucherBatch {
     pub kind: String,
     pub seconds_value: i64,
     pub points_value_centi: i64,
+    /// The Face Value of each card; 0 for a promo batch.
     pub cash_amount_cents: i64,
     pub expires_at: Option<String>,
     pub created_at: String,
     pub voided_at: Option<String>,
     pub voided_audit_event_id: Option<String>,
+    /// Reseller (ADR-0093): all three are set or all are `None`, fixed at mint.
+    pub reseller_id: Option<String>,
+    pub reseller_name: Option<String>,
+    /// What each redeemed card adds to Voucher Sales instead of the Face Value.
+    pub reseller_price_cents: Option<i64>,
 }
 
-impl
-    From<(
-        String,
-        String,
-        String,
-        i64,
-        i64,
-        String,
-        i64,
-        i64,
-        i64,
-        Option<String>,
-        String,
-        Option<String>,
-        Option<String>,
-    )> for VoucherBatch
-{
-    fn from(
-        value: (
-            String,
-            String,
-            String,
-            i64,
-            i64,
-            String,
-            i64,
-            i64,
-            i64,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<String>,
-        ),
-    ) -> Self {
-        Self {
-            id: value.0,
-            name: value.1,
-            prefix: value.2,
-            suffix_length: value.3,
-            count: value.4,
-            kind: value.5,
-            seconds_value: value.6,
-            points_value_centi: value.7,
-            cash_amount_cents: value.8,
-            expires_at: value.9,
-            created_at: value.10,
-            voided_at: value.11,
-            voided_audit_event_id: value.12,
-        }
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for VoucherBatch {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        use sqlx::Row;
+        Ok(Self {
+            id: row.try_get("id")?,
+            name: row.try_get("name")?,
+            prefix: row.try_get("prefix")?,
+            suffix_length: row.try_get("suffix_length")?,
+            count: row.try_get("count")?,
+            kind: row.try_get("kind")?,
+            seconds_value: row.try_get("seconds_value")?,
+            points_value_centi: row.try_get("points_value_centi")?,
+            cash_amount_cents: row.try_get("cash_amount_cents")?,
+            expires_at: row.try_get("expires_at")?,
+            created_at: row.try_get("created_at")?,
+            voided_at: row.try_get("voided_at")?,
+            voided_audit_event_id: row.try_get("voided_audit_event_id")?,
+            reseller_id: row.try_get("reseller_id")?,
+            reseller_name: row.try_get("reseller_name")?,
+            reseller_price_cents: row.try_get("reseller_price_cents")?,
+        })
     }
 }
 
@@ -838,6 +816,11 @@ pub struct CreateVoucherBatchInput {
     pub points_value_centi: i64,
     pub cash_amount_cents: Option<i64>,
     pub expires_at: Option<String>,
+    /// Reseller (ADR-0093): both or neither; only on a sold batch.
+    #[serde(default)]
+    pub reseller_id: Option<String>,
+    #[serde(default)]
+    pub reseller_price_cents: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]

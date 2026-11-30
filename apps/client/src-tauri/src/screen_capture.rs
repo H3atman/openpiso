@@ -1,4 +1,4 @@
-//! Screen Monitoring capture session (ADR-0093), thin slice (#53).
+//! Screen Monitoring capture session (ADR-0094), thin slice (#53).
 //!
 //! The Client keeps one outbound WebSocket to the Admin's
 //! `/api/screen/capture`; it opens no listener. The Admin says `grid` while an

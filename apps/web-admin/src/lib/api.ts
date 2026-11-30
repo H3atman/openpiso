@@ -93,6 +93,9 @@ import type {
   WebAdminSessionResponse,
   WheelSettings,
   WheelSettingsInput,
+  Reseller,
+  ResellerCollection,
+  ResellerInput,
 } from "./types";
 
 const BASE = "";
@@ -704,9 +707,9 @@ export function getCashOnHand(): Promise<CashOnHand> {
   return request<CashOnHand>("/web-admin/cash-on-hand");
 }
 
-/// `POST /web-admin/cash-collections` — carries only the kind; the Admin
-/// computes and returns the recorded amount.
-export function collectCash(kind: CashCollectionKind): Promise<CashCollection> {
+/// `POST /web-admin/cash-collections` for the coin box or voucher cash —
+/// carries only the kind; the Admin computes and returns the recorded amount.
+export function collectCash(kind: Exclude<CashCollectionKind, "reseller">): Promise<CashCollection> {
   return request<CashCollection>("/web-admin/cash-collections", {
     method: "POST",
     body: JSON.stringify({ kind }),
@@ -1419,5 +1422,47 @@ export function rejectTransferRequest(
   return request<PointsTransferRequest>("/web-admin/transfer-requests/reject", {
     method: "POST",
     body: JSON.stringify(input),
+  });
+}
+
+export function listResellers(): Promise<Reseller[]> {
+  return request<Reseller[]>("/web-admin/resellers");
+}
+
+export function createReseller(input: ResellerInput): Promise<Reseller> {
+  return request<Reseller>("/web-admin/resellers", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateReseller(id: string, input: ResellerInput): Promise<Reseller> {
+  return request<Reseller>(`/web-admin/resellers/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify(input),
+  });
+}
+
+/// A Reseller Collection: the owner's typed amount, refused above what the
+/// Reseller owes.
+export function recordResellerPayment(
+  resellerId: string,
+  amountCents: number,
+  note: string | null,
+): Promise<CashCollection> {
+  return request<CashCollection>("/web-admin/cash-collections", {
+    method: "POST",
+    body: JSON.stringify({ kind: "reseller", reseller_id: resellerId, amount_cents: amountCents, note }),
+  });
+}
+
+/// One Reseller's collections, newest first.
+export function listResellerCollections(id: string): Promise<ResellerCollection[]> {
+  return request<ResellerCollection[]>(`/web-admin/resellers/${encodeURIComponent(id)}/collections`);
+}
+
+export function archiveReseller(id: string): Promise<Reseller> {
+  return request<Reseller>(`/web-admin/resellers/${encodeURIComponent(id)}/archive`, {
+    method: "POST",
   });
 }

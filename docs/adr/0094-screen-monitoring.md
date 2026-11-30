@@ -1,4 +1,4 @@
-# ADR-0093: Screen Monitoring built into the Client
+# ADR-0094: Screen Monitoring built into the Client
 
 - Status: Accepted
 - Date: 2026-11-30
