@@ -425,6 +425,11 @@
                       {#if user}
                         <p class="truncate text-sm text-muted-foreground">{user}</p>
                       {/if}
+                      {#if pc.client_version}
+                        <p class="truncate text-xs text-muted-foreground" data-testid="client-version-{pc.id}">
+                          Client {pc.client_version}
+                        </p>
+                      {/if}
                     </div>
 
                     <div class="col-start-2 row-start-1 justify-self-end md:row-span-2 md:justify-self-start">
@@ -446,7 +451,7 @@
                       {/if}
                     </div>
 
-                    {#if incidents.length || suppressedUntil || clockDrift !== null}
+                    {#if incidents.length || suppressedUntil || clockDrift !== null || pc.client_version_differs}
                       <div
                         class="col-span-2 row-start-3 mt-2 flex flex-wrap items-center gap-1.5 md:col-span-1 md:col-start-1 md:row-start-2 md:mt-1.5"
                       >
@@ -476,6 +481,17 @@
                           >
                             <BellOffIcon aria-hidden="true" />
                             Suppressed until {formatDate(suppressedUntil)}
+                          </Badge>
+                        {/if}
+                        {#if pc.client_version_differs}
+                          <!-- The Admin's verdict (ADR-0094); the PC stays rentable. -->
+                          <Badge
+                            variant="outline"
+                            class="border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-100"
+                            data-testid="client-version-differs-{pc.id}"
+                          >
+                            <RefreshCwIcon aria-hidden="true" />
+                            Client differs from Admin
                           </Badge>
                         {/if}
                         {#if clockDrift !== null}

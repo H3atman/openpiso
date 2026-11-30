@@ -268,7 +268,25 @@ pub struct Pc {
     /// Signed Admin receipt time minus the Client's reported Unix time. A
     /// positive value means the Client clock is behind the Admin clock.
     pub clock_difference_ms: Option<i64>,
+    /// The Client version this PC last reported in a Heartbeat (ADR-0094);
+    /// `None` until it reports one.
+    pub client_version: Option<String>,
+    /// Whether that version differs from this Admin's. A differing PC stays
+    /// rentable; this is a mark for the Owner, never a gate.
+    pub client_version_differs: bool,
 }
+
+/// One `pcs` row as the PC reads select it: id, name, status,
+/// remaining_seconds, last_seen_at, clock_difference_ms, client_version.
+pub type PcRow = (
+    String,
+    String,
+    String,
+    i64,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PcSettings {
@@ -310,8 +328,12 @@ pub struct PcRegisterInput {
     pub registered_ip: Option<String>,
 }
 
-impl From<(String, String, String, i64, Option<String>, Option<i64>)> for Pc {
-    fn from(value: (String, String, String, i64, Option<String>, Option<i64>)) -> Self {
+impl From<PcRow> for Pc {
+    fn from(value: PcRow) -> Self {
+        let client_version_differs = value
+            .6
+            .as_deref()
+            .is_some_and(|version| version != env!("CARGO_PKG_VERSION"));
         Self {
             id: value.0,
             name: value.1,
@@ -325,6 +347,8 @@ impl From<(String, String, String, i64, Option<String>, Option<i64>)> for Pc {
             shutdown_grace_seconds: crate::db::DEFAULT_SHUTDOWN_GRACE_SECONDS,
             last_seen_at: value.4,
             clock_difference_ms: value.5,
+            client_version: value.6,
+            client_version_differs,
         }
     }
 }
