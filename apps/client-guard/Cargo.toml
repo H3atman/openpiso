@@ -12,8 +12,12 @@ authors.workspace = true
 # the cached endpoint file and the JSON body — no HTTP or TLS stack: the
 # request is a hand-written HTTP/1.1 POST over `TcpStream` to a plain-HTTP LAN
 # address, which is a far smaller thing to add to a SYSTEM service.
+#
+# ADR-0094 adds `minisign-verify`: the Guard installs a downloaded Client only
+# after its minisign signature verifies. Verify-only, no HTTP or TLS with it.
 
 [dependencies]
+minisign-verify.workspace = true
 openpiso-core = { path = "../../crates/openpiso-core" }
 serde.workspace = true
 serde_json.workspace = true

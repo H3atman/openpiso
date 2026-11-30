@@ -41,6 +41,10 @@ pub struct GuardState {
     pub power_off: bool,
     #[serde(default)]
     pub nonce: Option<String>,
+    /// The Client version this PC should run, named only while the Admin
+    /// considers the PC idle (ADR-0094). The Guard never decides timing.
+    #[serde(default)]
+    pub client_version: Option<String>,
 }
 
 /// The widened poll body (ADR-0078): the Guard's own facts, flattened exactly
@@ -222,6 +226,7 @@ mod tests {
             Some(GuardState {
                 power_off: true,
                 nonce: Some("abc".to_owned()),
+                client_version: None,
             })
         );
     }
@@ -246,6 +251,7 @@ mod tests {
             Some(GuardState {
                 power_off: false,
                 nonce: None,
+                client_version: None,
             })
         );
     }

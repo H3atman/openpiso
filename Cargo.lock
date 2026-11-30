@@ -622,6 +622,7 @@ dependencies = [
 name = "client-guard"
 version = "0.12.13"
 dependencies = [
+ "minisign-verify",
  "openpiso-core",
  "serde",
  "serde_json",

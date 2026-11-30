@@ -71,12 +71,41 @@ jobs:
       - name: Install frontend dependencies
         run: bun install --frozen-lockfile
 
+      # Client Update (ADR-0094): the Guard verifies the Client installer
+      # against a public key compiled into it. This job has no release private
+      # key, so it makes a throwaway pair and compiles the public half into
+      # both Clients' Guards (build.rs reads OPENPISO_UPDATE_PUBKEY).
+      - name: Create a throwaway Client Update key
+        shell: pwsh
+        run: |
+          $key = Join-Path $env:RUNNER_TEMP "update-smoke.key"
+          bun --cwd apps/client tauri signer generate --ci -w $key -p smoke-password
+          if ($LASTEXITCODE -ne 0) { throw "signer generate failed" }
+          $pub = (Get-Content "$key.pub" -Raw).Trim()
+          Add-Content -Path $env:GITHUB_ENV -Value "OPENPISO_UPDATE_PUBKEY=$pub"
+          Add-Content -Path $env:GITHUB_ENV -Value "UPDATE_SMOKE_KEY=$key"
+
       - name: Build unsigned Admin and Client installers
         run: bun run build:installers
 
+      # The Client Update leg needs a Client whose version differs from the
+      # Admin's. Build one more Client at 0.0.1, then restore the versions.
+      - name: Build an older Client for the Client Update leg
+        shell: pwsh
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          [IO.File]::WriteAllText("Cargo.toml", ([regex]'(?m)^version = "[^"]+"').Replace($cargo, 'version = "0.0.1"', 1))
+          $conf = Get-Content apps/client/src-tauri/tauri.conf.json -Raw
+          [IO.File]::WriteAllText("apps/client/src-tauri/tauri.conf.json", ([regex]'"version": "[^"]+"').Replace($conf, '"version": "0.0.1"', 1))
+          bun --cwd apps/client tauri build --bundles nsis
+          if ($LASTEXITCODE -ne 0) { throw "older Client build failed" }
+          New-Item -ItemType Directory -Path dist/installers-older/client -Force | Out-Null
+          Copy-Item "target/release/bundle/nsis/OpenPiso Client_0.0.1_x64-setup.exe" dist/installers-older/client/
+          git checkout -- Cargo.toml Cargo.lock apps/client/src-tauri/tauri.conf.json
+
       - name: Smoke-test installers on this runner
         shell: pwsh
-        run: ./scripts/windows/installer-smoke.ps1 -InstallerDir dist/installers -OutDir smoke-out
+        run: ./scripts/windows/installer-smoke.ps1 -InstallerDir dist/installers -OutDir smoke-out -UpdateKey $env:UPDATE_SMOKE_KEY -UpdateKeyPassword smoke-password -OlderClientDir dist/installers-older/client
 
       - uses: actions/upload-artifact@v4
         if: always()

@@ -32,6 +32,8 @@ pub enum PipeEvent {
     AdminEndpoint {
         url: String,
         mac: String,
+        /// The Client's own version, when it reported one.
+        client_version: Option<String>,
     },
 }
 
@@ -547,13 +549,23 @@ mod platform {
             let mut exit_message = None;
             loop {
                 match instance.read_message() {
-                    Ok(Some(GuardMessage::AdminEndpoint { url, mac })) => {
+                    Ok(Some(GuardMessage::AdminEndpoint {
+                        url,
+                        mac,
+                        client_version,
+                    })) => {
                         info!(
                             target: "openpiso_client_guard::pipe",
                             %url,
+                            ?client_version,
                             "Client reported its Admin endpoint"
                         );
-                        if events.send(PipeEvent::AdminEndpoint { url, mac }).is_err() {
+                        let event = PipeEvent::AdminEndpoint {
+                            url,
+                            mac,
+                            client_version,
+                        };
+                        if events.send(event).is_err() {
                             return;
                         }
                     }

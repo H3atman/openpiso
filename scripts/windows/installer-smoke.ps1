@@ -10,11 +10,22 @@
 # unconfigured Web Admin; that the Client installs with a running Guard; and
 # that the Client's heartbeat shows up as a Pending PC with the right Approval
 # Code. It never approves the PC. A JSON report lands in -OutDir either way.
+#
+# Client Update leg (ADR-0094), only when -UpdateKey and -OlderClientDir are
+# both given: the Client installed in step 4 is the OLDER build from
+# -OlderClientDir, whose Guard was compiled with the public half of -UpdateKey
+# (OPENPISO_UPDATE_PUBKEY). After the Pending PC check, the current Client
+# installer from -InstallerDir is signed with -UpdateKey and offered by the
+# running Admin; the leg then watches the Guard replace itself and the Client,
+# and keeps a timeline and the Guard's log lines in -OutDir as evidence.
 
 param(
     [Parameter(Mandatory = $true)]
     [string]$InstallerDir,
-    [string]$OutDir = "smoke-out"
+    [string]$OutDir = "smoke-out",
+    [string]$UpdateKey,
+    [string]$UpdateKeyPassword,
+    [string]$OlderClientDir
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,12 +34,19 @@ $webAdmin = "http://127.0.0.1:8080/web-admin"
 $adminExe = "$env:LOCALAPPDATA\OpenPiso Central Terminal\openpiso-admin.exe"
 $clientExe = "$env:ProgramFiles\OpenPiso Client\openpiso-client.exe"
 $guardService = "OpenPisoClientGuard"
+$guardExe = "$env:ProgramFiles\OpenPiso Client\resources\client-guard.exe"
+$guardLogDir = "$env:ProgramData\OpenPiso\logs"
+$repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
+$updateLeg = [bool]($UpdateKey -and $OlderClientDir)
+$payloadRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+$payloadDir = Join-Path $payloadRoot "openpiso-client-payload"
 
 $checks = New-Object System.Collections.ArrayList
 $failed = $false
 $clientLaunchedBy = $null
 $pending = $null
 $installers = @{}
+$updateReport = $null
 
 # Records a check and prints it; a failure stops the remaining checks.
 function Add-Check([string]$Name, [bool]$Ok, [string]$Detail) {
@@ -54,12 +72,22 @@ function Wait-Until([scriptblock]$Condition, [int]$TimeoutSeconds, [int]$Interva
     }
 }
 
-function Find-Installer([string]$SubDir) {
-    $found = @(Get-ChildItem -Path (Join-Path $InstallerDir $SubDir) -Filter "*-setup.exe" -File -ErrorAction SilentlyContinue)
+function Find-InstallerIn([string]$Dir) {
+    $found = @(Get-ChildItem -Path $Dir -Filter "*-setup.exe" -File -ErrorAction SilentlyContinue)
     if ($found.Count -ne 1) {
-        throw "Expected exactly one *-setup.exe in $(Join-Path $InstallerDir $SubDir), found $($found.Count)"
+        throw "Expected exactly one *-setup.exe in $Dir, found $($found.Count)"
     }
     return $found[0]
+}
+
+function Find-Installer([string]$SubDir) {
+    return Find-InstallerIn (Join-Path $InstallerDir $SubDir)
+}
+
+# Every Guard log line, oldest first, as text (the logs are JSON lines).
+function Get-GuardLogLines {
+    @(Get-ChildItem -Path $guardLogDir -Filter "client-guard.*.log" -File -ErrorAction SilentlyContinue |
+        Sort-Object Name | ForEach-Object { Get-Content -Path $_.FullName })
 }
 
 try {
@@ -83,7 +111,13 @@ try {
         Add-Check $rule.check ($ports -contains "$($rule.protocol) 3210") "'$($rule.name)' enabled inbound allow filters: $($ports -join ', ')"
     }
 
-    # 3. Admin serves an unconfigured Web Admin.
+    # 3. Admin serves an unconfigured Web Admin. For the Client Update leg the
+    # Admin looks for its Client payload in an empty directory; the files appear
+    # only when the leg starts, so nothing updates early.
+    if ($updateLeg) {
+        New-Item -ItemType Directory -Path $payloadDir -Force | Out-Null
+        $env:OPENPISO_CLIENT_PAYLOAD_DIR = $payloadDir
+    }
     Start-Process -FilePath $adminExe | Out-Null
     $session = Wait-Until { Invoke-RestMethod -Uri "$webAdmin/session" -UseBasicParsing -TimeoutSec 5 } 120 2
     Add-Check "web_admin_session" ($null -ne $session) "GET /web-admin/session within 120 s"
@@ -91,7 +125,10 @@ try {
 
     # 4. Client installer. Its hook can abort without a documented exit code,
     # so the files and the Guard service are checked too.
-    $proc = Start-Process -FilePath $clientInstaller.FullName -ArgumentList "/S" -Wait -PassThru
+    $installFirst = $clientInstaller
+    if ($updateLeg) { $installFirst = Find-InstallerIn $OlderClientDir }
+    $installers["client_installed_first"] = $installFirst.Name
+    $proc = Start-Process -FilePath $installFirst.FullName -ArgumentList "/S" -Wait -PassThru
     Add-Check "client_installer_exit" ($proc.ExitCode -eq 0) "exit code $($proc.ExitCode)"
     Add-Check "client_exe_installed" (Test-Path $clientExe) $clientExe
     $guard = Wait-Until {
@@ -140,6 +177,85 @@ try {
     Add-Check "approval_code" ($pending.approval_code -ceq $expectedCode) "mac $($pending.mac) -> $($pending.approval_code), expected $expectedCode"
     $localIps = @("127.0.0.1") + @(Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { $_.IPAddress })
     Add-Check "pending_source_ip" ($localIps -contains $pending.source_ip) "source_ip $($pending.source_ip) is this machine"
+
+    # 8. Client Update leg (ADR-0094).
+    if ($updateLeg -and $clientLaunchedBy -ne "guard") {
+        # Without a console session the Guard cannot start the Update Cover and
+        # refuses the update before touching the Client. That is not a pass.
+        Write-Host "::warning::Client Update leg skipped: the Guard could not launch the Client, so there is no console session for the Update Cover"
+        [void]$checks.Add([ordered]@{ name = "client_update_skipped"; ok = $true; detail = "no console session (client launched by $clientLaunchedBy)" })
+    } elseif ($updateLeg) {
+        $updateEvidence = [ordered]@{}
+        $logBefore = @(Get-GuardLogLines).Count
+        $guardHashBefore = (Get-FileHash -Path $guardExe -Algorithm SHA256).Hash
+        $updateEvidence.guard_sha256_before = $guardHashBefore
+        $updateEvidence.guard_status_before = "$((Get-Service -Name $guardService).Status)"
+        $updateEvidence.client_running_before = [bool](Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue)
+        Add-Check "update_guard_running_before" ($updateEvidence.guard_status_before -eq "Running") "$guardService is $($updateEvidence.guard_status_before)"
+        Add-Check "update_client_running_before" $updateEvidence.client_running_before "openpiso-client is running"
+
+        # The Admin serves the current Client, signed with the throwaway key.
+        $payloadInstaller = Join-Path $payloadDir "client-setup.exe"
+        Copy-Item -Path $clientInstaller.FullName -Destination $payloadInstaller -Force
+        & bun --cwd (Join-Path $repoRoot "apps/client") tauri signer sign -f (Resolve-Path $UpdateKey) -p $UpdateKeyPassword $payloadInstaller
+        Add-Check "update_payload_signed" ($LASTEXITCODE -eq 0 -and (Test-Path "$payloadInstaller.sig")) "$payloadInstaller.sig"
+        $triggeredAt = Get-Date
+
+        # Sample until the Guard binary has changed, the Guard and Client are
+        # back, and the cover (if it was ever seen) is gone.
+        $timeline = New-Object System.Collections.ArrayList
+        $coverSeen = $false
+        $coverWithGuardDown = $false
+        $guardDownSeen = $false
+        $finished = $false
+        $deadline = $triggeredAt.AddMinutes(8)
+        while ((Get-Date) -lt $deadline) {
+            $guardStatus = "$((Get-Service -Name $guardService -ErrorAction SilentlyContinue).Status)"
+            $cover = [bool](Get-Process -Name "openpiso-update-cover" -ErrorAction SilentlyContinue)
+            $installerRunning = [bool](Get-Process -Name "openpiso-client-update-setup" -ErrorAction SilentlyContinue)
+            $clientUp = [bool](Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue)
+            [void]$timeline.Add([pscustomobject]@{
+                seconds = [math]::Round(((Get-Date) - $triggeredAt).TotalSeconds, 1)
+                guard = $guardStatus; cover = $cover; installer = $installerRunning; client = $clientUp
+            })
+            if ($cover) { $coverSeen = $true }
+            if ($guardStatus -ne "Running") {
+                $guardDownSeen = $true
+                if ($cover) { $coverWithGuardDown = $true }
+            }
+            $replaced = (Test-Path $guardExe) -and ((Get-FileHash -Path $guardExe -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash -ne $guardHashBefore)
+            if ($replaced -and $guardStatus -eq "Running" -and $clientUp -and $coverSeen -and -not $cover) { $finished = $true; break }
+            Start-Sleep -Milliseconds 250
+        }
+        New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+        $timeline | Export-Csv -Path (Join-Path $OutDir "client-update-timeline.csv") -NoTypeInformation
+        $guardLog = @(Get-GuardLogLines)
+        $guardLog | Select-Object -Skip $logBefore | Where-Object { $_ -match "Client Update|Client Guard starting|Client liveness|Client exit accepted|Tamper Kill" } |
+            Set-Content -Path (Join-Path $OutDir "client-update-guard-log.txt") -Encoding UTF8
+        $updateLines = @(Get-Content (Join-Path $OutDir "client-update-guard-log.txt"))
+        $updateEvidence.guard_sha256_after = (Get-FileHash -Path $guardExe -Algorithm SHA256).Hash
+        $updateEvidence.guard_status_after = "$((Get-Service -Name $guardService).Status)"
+        $updateEvidence.client_running_after = [bool](Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue)
+        $updateEvidence.update_cover_seen = $coverSeen
+        $updateEvidence.guard_stop_observed = $guardDownSeen
+        $updateEvidence.cover_up_while_guard_down = $coverWithGuardDown
+        $updateEvidence.seconds_to_finish = [math]::Round(((Get-Date) - $triggeredAt).TotalSeconds, 1)
+        $script:updateReport = $updateEvidence
+
+        Add-Check "update_cover_seen" $coverSeen "openpiso-update-cover process observed"
+        if ($guardDownSeen) {
+            Add-Check "update_cover_survived_guard_stop" $coverWithGuardDown "cover running in a sample where the Guard service was not Running"
+        }
+        Add-Check "update_guard_replaced" ($updateEvidence.guard_sha256_after -ne $guardHashBefore) "client-guard.exe hash changed"
+        Add-Check "update_guard_running_after" ($updateEvidence.guard_status_after -eq "Running") "$guardService is $($updateEvidence.guard_status_after)"
+        Add-Check "update_client_running_after" $updateEvidence.client_running_after "openpiso-client is running"
+        Add-Check "update_cover_closed" $finished "cover gone after the new Client is up (finished within 8 min: $finished)"
+        foreach ($stage in @("Admin names a different version", "signature verified", "Update Cover started", "stopping the Client", "running the installer", "Client exit accepted")) {
+            Add-Check "update_log_$($stage -replace '[^A-Za-z]+', '_')" ([bool]($updateLines | Where-Object { $_ -match [regex]::Escape($stage) })) "Guard log has '$stage'"
+        }
+        Add-Check "update_no_tamper_kill" (-not ($updateLines | Where-Object { $_ -match "Tamper Kill detected" })) "no Tamper Kill in the Guard log during the update"
+        Add-Check "update_new_guard_started" (@($updateLines | Where-Object { $_ -match "Client Guard starting" }).Count -ge 1) "a Guard started after the installer ran"
+    }
 } catch {
     # A failed check already recorded itself; anything else is a script error.
     if (-not $failed) {
@@ -151,7 +267,7 @@ try {
     # Stop the Guard first, or it relaunches the Client every 15 s.
     try { sc.exe stop $guardService | Out-Null } catch {}
     try { sc.exe config $guardService start= disabled | Out-Null } catch {}
-    Get-Process -Name "openpiso-client", "openpiso-admin" -ErrorAction SilentlyContinue |
+    Get-Process -Name "openpiso-client", "openpiso-admin", "openpiso-update-cover", "openpiso-client-update-setup" -ErrorAction SilentlyContinue |
         Stop-Process -Force -ErrorAction SilentlyContinue
 
     $report = [ordered]@{
@@ -160,6 +276,7 @@ try {
         client_launched_by = $clientLaunchedBy
         pending_pc = $pending
         installers = $installers
+        client_update = $updateReport
     }
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     $report | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $OutDir "installer-smoke.json") -Encoding UTF8

@@ -16,6 +16,7 @@ use tracing::{error, info, warn};
 
 mod arming;
 mod classification;
+mod client_update;
 mod diagnostics;
 mod endpoint;
 mod forwarding;
@@ -25,6 +26,7 @@ mod power;
 mod relaunch;
 mod relauncher;
 mod shared;
+mod update_cover;
 
 use shared::GuardShared;
 
@@ -67,6 +69,14 @@ pub(crate) fn unix_time_millis() -> i64 {
 }
 
 fn main() {
+    // The Update Cover (ADR-0094) is this same executable, copied outside the
+    // install directory. It is a plain window, not a service: no logging, no
+    // pipe, no Admin contact.
+    if std::env::args().any(|argument| argument == "--update-cover") {
+        update_cover::run();
+        return;
+    }
+
     // Keep the non-blocking writer guard alive until service exit so queued
     // events flush to the machine-wide diagnostic log.
     let _log_guard = match diagnostics::init_tracing() {
@@ -331,6 +341,9 @@ fn tracked_process_state(
 /// fact is never older than one probe round when the Admin reads it.
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
 
+/// How long a failed Client Update waits before the next attempt (ADR-0094).
+const UPDATE_RETRY_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+
 /// One poll round against the cached endpoint (ADR-0077): the Guard's facts
 /// and, riding the same request, at most one bounded batch of Forwarded
 /// Diagnostics (ADR-0078). The Guard gains no second network call.
@@ -360,6 +373,11 @@ fn poll_once(shared: &GuardShared) -> Option<poll::GuardState> {
 /// fails silent by design: with no endpoint, no Admin, or no answer, the PC
 /// simply stays on.
 fn spawn_poll_thread(shared: Arc<GuardShared>) {
+    // No Client Update is attempted before this instant. In memory only, so a
+    // Guard restart or reboot clears it.
+    let mut update_retry_at: Option<Instant> = None;
+    // The stale-Client error is logged once per Guard process, not every poll.
+    let mut stale_client_logged = false;
     let spawned = std::thread::Builder::new()
         .name("openpiso-guard-poll".to_owned())
         .spawn(move || loop {
@@ -372,6 +390,55 @@ fn spawn_poll_thread(shared: Arc<GuardShared>) {
             let Some(state) = poll_once(&shared) else {
                 continue;
             };
+
+            // Client Update (ADR-0094). The Admin names a version only while
+            // this PC is idle; a failure leaves the Client as it is and the
+            // next attempt waits out UPDATE_RETRY_COOLDOWN. A version named
+            // before a Client reported its endpoint to this Guard is ignored:
+            // the cached endpoint may be another PC's.
+            // The Guard also waits out the last attempt's cooldown from disk,
+            // because the installer replaces the Guard that made it.
+            let client_version = shared.client_version();
+            if let Some(version) = state
+                .client_version
+                .as_deref()
+                .filter(|version| client_update::is_needed(version, client_version.as_deref()))
+                .filter(|_| shared.endpoint_reported())
+                .inspect(|version| {
+                    if !stale_client_logged && client_update::attempt_recorded(version) {
+                        stale_client_logged = true;
+                        error!(
+                            target: "openpiso_client_guard::update",
+                            named_version = %version,
+                            guard_version = env!("CARGO_PKG_VERSION"),
+                            client_version = ?client_version,
+                            "Client Update: the Client is still not on the named version after the last attempt"
+                        );
+                    }
+                })
+                .filter(|_| update_retry_at.is_none_or(|at| Instant::now() >= at))
+                .filter(|version| {
+                    !client_update::attempt_cooldown_active(version, UPDATE_RETRY_COOLDOWN)
+                })
+            {
+                if let Some((url, _mac)) = shared.poll_target() {
+                    match client_update::apply(&url, version) {
+                        Ok(()) => info!(
+                            target: "openpiso_client_guard::update",
+                            "Client Update: finished"
+                        ),
+                        Err(error) => {
+                            update_retry_at = Some(Instant::now() + UPDATE_RETRY_COOLDOWN);
+                            error!(
+                                target: "openpiso_client_guard::update",
+                                %error,
+                                "Client Update failed; the Client is unchanged"
+                            );
+                        }
+                    }
+                    continue;
+                }
+            }
             if !power::should_power_off(
                 state.power_off,
                 state.nonce.as_deref(),
@@ -494,15 +561,25 @@ fn run_guard_loop() {
                 pending_relaunch = None;
                 relaunch_retries = 0;
                 clear_end_session_notice();
+                // The Update Cover waits for this marker (ADR-0094).
+                let marker = update_cover::client_up_marker();
+                if let Some(directory) = marker.parent() {
+                    let _ = std::fs::create_dir_all(directory);
+                }
+                let _ = std::fs::write(&marker, b"");
                 shared.set_client_connected(true);
                 shared.set_disarmed(false);
                 info!(target: "openpiso_client_guard", "Client liveness established");
             }
-            Ok(pipe::PipeEvent::AdminEndpoint { url, mac }) => {
+            Ok(pipe::PipeEvent::AdminEndpoint {
+                url,
+                mac,
+                client_version,
+            }) => {
                 // Cached so the poll survives the Client that reported it,
                 // including across a Guard restart on a PC whose Client never
                 // starts again.
-                if let Some(updated) = shared.learn_endpoint(&url, &mac) {
+                if let Some(updated) = shared.learn_endpoint(&url, &mac, client_version) {
                     if let Err(error) = endpoint::save(&updated) {
                         warn!(
                             target: "openpiso_client_guard",
@@ -514,6 +591,16 @@ fn run_guard_loop() {
             }
             Ok(pipe::PipeEvent::ClientDisconnected { message }) => {
                 shared.set_client_connected(false);
+                // A Client Update stops the Client on purpose (ADR-0094). It
+                // is not a Tamper Kill, and nothing relaunches it: the
+                // installer is about to replace this Guard.
+                if client_update::in_progress() {
+                    info!(
+                        target: "openpiso_client_guard",
+                        "Client exit accepted: Client Update in progress"
+                    );
+                    continue;
+                }
                 // Stamp the death before any grace wait so attribution uses
                 // the instant the pipe dropped, not when it was classified.
                 let kill_timestamp = unix_time_millis();
@@ -636,7 +723,9 @@ fn run_guard_loop() {
                 if Instant::now().duration_since(last_level_check) >= relaunch::LEVEL_CHECK_INTERVAL
                 {
                     last_level_check = Instant::now();
-                    let relaunch_in_flight = next_relaunch.is_some() || pending_relaunch.is_some();
+                    let relaunch_in_flight = next_relaunch.is_some()
+                        || pending_relaunch.is_some()
+                        || client_update::in_progress();
                     if relaunch::should_level_relaunch(
                         shared.client_connected(),
                         arm_state == arming::ArmState::Armed,

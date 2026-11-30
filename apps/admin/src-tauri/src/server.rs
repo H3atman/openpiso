@@ -5,7 +5,7 @@ use axum::{
         rejection::{JsonRejection, PathRejection},
         ConnectInfo, FromRef, FromRequestParts, Path, State,
     },
-    http::{request::Parts, HeaderMap, StatusCode},
+    http::{header::CONTENT_TYPE, request::Parts, HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -28,6 +28,7 @@ use crate::{
     accounts::{self, AccountCreator},
     audit::{self, NewAuditEvent},
     auth::{AccountToken, AccountTokens},
+    client_update,
     db,
     diagnostic_request::DiagnosticRequestRegistry,
     errors::AppError,
@@ -219,6 +220,14 @@ pub(crate) fn router_with_throttle(
         // desired power state. It never creates or rebinds a PC row, and it
         // carries no session, money, time, or Points authority.
         .route("/api/guard/state", post(guard_state))
+        // Client Update payload (ADR-0094): the signed Client installer and
+        // its signature. Unauthenticated like the poll; the Guard installs
+        // nothing that does not verify against its compiled-in release key.
+        .route("/api/client-update/installer", get(client_update_installer))
+        .route(
+            "/api/client-update/installer.sig",
+            get(client_update_signature),
+        )
         .with_state(ServerState {
             pool,
             events,
@@ -1073,6 +1082,7 @@ async fn guard_state(
         nonce: None,
         decided_at: None,
         poll_interval_secs: GUARD_POLL_INTERVAL_SECS,
+        client_version: None,
     };
     let mac = read_mac_header(&headers);
     if let Some(forwarded) = input.forwarded {
@@ -1084,8 +1094,13 @@ async fn guard_state(
         Some(mac) => db::pcs::pc_id_by_mac(&state.pool, mac).await?,
         None => None,
     };
+    // A PC the Admin does not know has no session either, so it may update.
+    let client_version = client_version_for(&state, pc_id.as_deref()).await?;
     let Some(pc_id) = pc_id else {
-        return Ok(Json(stay_on));
+        return Ok(Json(GuardStateResponse {
+            client_version,
+            ..stay_on
+        }));
     };
     let facts = GuardFacts {
         received_at: chrono::Utc::now(),
@@ -1094,14 +1109,56 @@ async fn guard_state(
         relaunch_attempts: input.relaunch_attempts.max(0),
     };
     let Some(order) = state.guards.record_poll(&pc_id, facts) else {
-        return Ok(Json(stay_on));
+        return Ok(Json(GuardStateResponse {
+            client_version,
+            ..stay_on
+        }));
     };
     Ok(Json(GuardStateResponse {
         power_off: true,
         nonce: Some(order.nonce),
         decided_at: Some(order.decided_at.to_rfc3339()),
         poll_interval_secs: GUARD_POLL_INTERVAL_SECS,
+        // A PC being powered off is never updated.
+        client_version: None,
     }))
+}
+
+/// The Client version this PC should run (ADR-0094): the Admin's own, named
+/// only when the Admin carries a Client and the PC has no session of any kind.
+/// The Admin alone decides timing; the Guard acts on what it is told.
+async fn client_version_for(
+    state: &ServerState,
+    pc_id: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    let Some(version) = client_update::carried_version() else {
+        return Ok(None);
+    };
+    if let Some(pc_id) = pc_id {
+        let pc = state.sessions.enrich_pc(db::pcs::pc(&state.pool, pc_id).await?).await;
+        if pc.active_session.is_some() || pc.remaining_seconds > 0 {
+            return Ok(None);
+        }
+    }
+    Ok(Some(version.to_owned()))
+}
+
+async fn client_update_installer() -> Response {
+    serve_client_payload(client_update::INSTALLER_FILE).await
+}
+
+async fn client_update_signature() -> Response {
+    serve_client_payload(client_update::SIGNATURE_FILE).await
+}
+
+async fn serve_client_payload(name: &'static str) -> Response {
+    let Some(path) = client_update::payload_file(name) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match tokio::task::spawn_blocking(move || std::fs::read(path)).await {
+        Ok(Ok(bytes)) => ([(CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 #[expect(

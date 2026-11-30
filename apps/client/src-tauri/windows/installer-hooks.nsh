@@ -23,6 +23,34 @@
   !define OLD_GUARD_EXE "$INSTDIR\resources\openpiso-client-guard.exe"
 !endif
 
+!macro NSIS_HOOK_PREINSTALL
+  ; A running Guard holds its own image open, so the installer cannot
+  ; overwrite resources\client-guard.exe until the service has stopped. A
+  ; Client Update (ADR-0094) runs this installer from that very Guard, so the
+  ; service must be stopped before files are written, not after. A fresh
+  ; install has no service (sc stop returns 1060) and waits for nothing.
+  nsExec::ExecToLog 'sc stop "${GUARD_SERVICE}"'
+  Pop $R7
+  ${If} $R7 == 0
+    StrCpy $R8 0
+    preinstall_guard_wait:
+      nsExec::ExecToLog 'cmd /C "sc query ${GUARD_SERVICE} | find /I "STOPPED""'
+      Pop $R9
+      ${If} $R9 == 0
+        Goto preinstall_guard_stopped
+      ${EndIf}
+      IntOp $R8 $R8 + 1
+      ${If} $R8 >= 20
+        Goto preinstall_guard_stopped
+      ${EndIf}
+      Sleep 500
+      Goto preinstall_guard_wait
+    preinstall_guard_stopped:
+    ; The service reports STOPPED a moment before its process exits.
+    Sleep 1000
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
   ; Validate the replacement before stopping a working Guard. An incomplete
   ; bundle must not turn an existing protected installation into an unguarded

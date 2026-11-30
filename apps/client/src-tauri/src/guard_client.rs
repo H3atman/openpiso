@@ -333,6 +333,7 @@ pub fn report_endpoint(server_url: &str, mac: Option<&str>) {
     send_message(GuardMessage::AdminEndpoint {
         url: url.clone(),
         mac: mac.clone(),
+        client_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
     });
     *reported = Some((url, mac));
 }

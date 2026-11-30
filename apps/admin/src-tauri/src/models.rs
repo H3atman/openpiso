@@ -1115,6 +1115,10 @@ pub struct GuardStateResponse {
     pub decided_at: Option<String>,
     /// Seconds the Guard should wait before polling again.
     pub poll_interval_secs: u64,
+    /// The Client version this PC should run (ADR-0094). Present only while
+    /// the Admin carries a Client and the PC has no session of any kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

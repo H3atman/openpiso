@@ -38,7 +38,15 @@ pub enum GuardMessage {
     /// different PC, or as none at all. It carries no authority — the Admin
     /// looks the PC up read-only and the Guard still decides everything local
     /// by itself.
-    AdminEndpoint { url: String, mac: String },
+    ///
+    /// `client_version` is the Client's own version, for the Guard's Client
+    /// Update check (ADR-0094). It is an optional trailing field: a message
+    /// without it decodes as "version unknown".
+    AdminEndpoint {
+        url: String,
+        mac: String,
+        client_version: Option<String>,
+    },
 }
 
 impl GuardMessage {
@@ -54,11 +62,19 @@ impl GuardMessage {
         match self {
             Self::CleanExit(reason) => vec![Self::CLEAN_EXIT_TAG, *reason as u8],
             Self::OsShutdown => vec![Self::OS_SHUTDOWN_TAG],
-            Self::AdminEndpoint { url, mac } => {
+            Self::AdminEndpoint {
+                url,
+                mac,
+                client_version,
+            } => {
                 let mut bytes = vec![Self::ADMIN_ENDPOINT_TAG];
                 bytes.extend_from_slice(url.as_bytes());
                 bytes.push(Self::FIELD_SEPARATOR);
                 bytes.extend_from_slice(mac.as_bytes());
+                if let Some(version) = client_version {
+                    bytes.push(Self::FIELD_SEPARATOR);
+                    bytes.extend_from_slice(version.as_bytes());
+                }
                 bytes
             }
         }
@@ -80,16 +96,29 @@ impl GuardMessage {
                     return None;
                 }
                 let body = std::str::from_utf8(body).ok()?;
-                let (url, mac) = body.split_once('\n')?;
+                let (url, rest) = body.split_once('\n')?;
+                let (mac, client_version) = match rest.split_once('\n') {
+                    Some((mac, version)) => (mac, Some(version)),
+                    None => (rest, None),
+                };
                 if !url.starts_with("http://") && !url.starts_with("https://") {
                     return None;
                 }
                 if mac.is_empty() || !mac.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
                     return None;
                 }
+                if client_version.is_some_and(|version| {
+                    version.is_empty()
+                        || !version
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+                }) {
+                    return None;
+                }
                 Some(Self::AdminEndpoint {
                     url: url.to_owned(),
                     mac: mac.to_owned(),
+                    client_version: client_version.map(str::to_owned),
                 })
             }
             _ => None,
@@ -130,6 +159,7 @@ mod tests {
         let message = GuardMessage::AdminEndpoint {
             url: "http://192.168.1.2:3210".to_owned(),
             mac: "aa:bb:cc:dd:ee:ff".to_owned(),
+            client_version: Some("0.12.13".to_owned()),
         };
         assert_eq!(GuardMessage::decode(&message.encode()), Some(message));
     }
@@ -143,18 +173,21 @@ mod tests {
         let oversized = GuardMessage::AdminEndpoint {
             url: format!("http://{}", "a".repeat(MAX_ADMIN_ENDPOINT_BYTES)),
             mac: "aa:bb:cc:dd:ee:ff".to_owned(),
+            client_version: None,
         };
         assert_eq!(GuardMessage::decode(&oversized.encode()), None);
 
         let scheme_less = GuardMessage::AdminEndpoint {
             url: "192.168.1.2:3210".to_owned(),
             mac: "aa:bb:cc:dd:ee:ff".to_owned(),
+            client_version: None,
         };
         assert_eq!(GuardMessage::decode(&scheme_less.encode()), None);
 
         let junk_mac = GuardMessage::AdminEndpoint {
             url: "http://192.168.1.2:3210".to_owned(),
             mac: "not a mac".to_owned(),
+            client_version: None,
         };
         assert_eq!(GuardMessage::decode(&junk_mac.encode()), None);
     }
