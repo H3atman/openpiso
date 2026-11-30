@@ -675,7 +675,10 @@ try {
                 -WebSession $web -UseBasicParsing -TimeoutSec 10
             $updateEvidence.host_reachability_after = "$($hostCheck.host_reachability.state)"
             Add-Check "update_host_reachable" ($updateEvidence.host_reachability_after -eq "reachable") "Host Reachability $($updateEvidence.host_reachability_after)"
-            $eventTypes = @(Invoke-RestMethod -Uri "$webAdmin/audit/event-types" -WebSession $web -UseBasicParsing -TimeoutSec 10)
+            # Invoke-RestMethod hands back a JSON array as ONE object; piping it
+            # through ForEach-Object unrolls it into strings. Without that,
+            # -contains never matches and both checks below pass vacuously.
+            $eventTypes = @(Invoke-RestMethod -Uri "$webAdmin/audit/event-types" -WebSession $web -UseBasicParsing -TimeoutSec 10 | ForEach-Object { $_ } | ForEach-Object { "$_" })
             $updateEvidence.audit_event_types = $eventTypes
             Add-Check "update_no_reachability_mismatch" (-not ($eventTypes -contains "pc_monitoring_incident_opened")) "audit event types: $($eventTypes -join ', ')"
             Add-Check "update_no_escalated_power_off" (-not ($eventTypes -contains "pc_escalated_power_off")) "no pc_escalated_power_off in the Audit Log"
