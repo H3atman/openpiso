@@ -37,9 +37,13 @@ for control.
   feature grants no input. Frame traffic is not human input (ADR-0074), so
   watching ends when the Owner Session idles out.
 - No Audit Log entry: there is one Owner and no staff accounts.
-- **Frames are not evidence.** Client identity is a spoofable MAC hint, so a
-  customer could forge their own PC's frames. This is accepted; fixing it needs
-  device authentication, which is out of scope.
+- **Frames are not evidence.** Client identity is a spoofable MAC hint, and a
+  bound MAC is accepted from any source address, so any device on the LAN can
+  pose as any PC, receive its start signal, and send frames as it. This is
+  accepted; fixing it needs device authentication, which is out of scope. The
+  Admin accepts one capture socket per PC and refuses a second, which stops a
+  late impostor from displacing a connected Client but not one that connects
+  first.
 
 ### Picture
 
@@ -57,15 +61,31 @@ and encodes JPEG itself.
   carries every PC's frames tagged by PC id. The page reports which tiles are on
   screen and which PC is enlarged. "The owner is watching" means this socket is
   open; closing, navigating away, hiding the tab, or Owner Session end stops it.
-- **Client to Admin**: the existing per-PC event stream tells a Client to start.
-  The Client then opens a WebSocket to `:3210`, sends frames up, and receives
-  the wanted tier or stop down the same socket. It closes the socket on stop and
-  stops capturing if the socket drops. The Client still opens no listener.
+- **Browser socket authority**: the upgrade requires a live Owner Session and
+  an `Origin` equal to the Web Admin's exact origin, port included. The
+  mutation-only Origin and CSRF check does not cover an upgrade, and the owner
+  cookie is sent to pages on the same host at another port. Owner Session
+  expiry is otherwise checked only when a request arrives, so the relay
+  re-checks the session while the socket is open and closes it on expiry.
+- **Client to Admin**: the wanted capture state for a PC (off, grid, or
+  enlarged) rides on every per-PC event stream update and every heartbeat
+  response, never as a one-off message, because the shared event queue drops
+  messages silently for a stream that falls behind. A Client told to capture
+  opens a WebSocket to `:3210`, sends frames up, and receives the wanted tier
+  or stop down the same socket. It closes the socket on stop and stops
+  capturing if the socket drops. The Client still opens no listener.
 - Only tiles visible on the page are fed. Each PC captures once, at the highest
   tier any viewer wants; the Admin fans frames out to any number of viewers.
-- A slow viewer gets the newest frame per PC; older frames are dropped.
-- The Admin discards frames it did not ask for, frames over about 512 KB, and
-  frames faster than the requested rate.
+- **Newest frame wins, by acknowledgement**: the page acknowledges each frame
+  it has shown, and the Admin sends a PC's newest frame to that viewer only
+  after the previous one was acknowledged, dropping the frames in between.
+  Dropping on socket pushback is not enough: a browser accepts and queues
+  seconds of frames before the server sees any.
+- The Admin discards frames it did not ask for and frames faster than the
+  requested rate. The size cap of about 512 KB is set as the capture socket's
+  maximum message and frame size, since the library otherwise accepts 64 MiB
+  messages before any check runs. Sends are awaited, so no outgoing buffer
+  grows without bound.
 
 ### UI
 
@@ -75,9 +95,13 @@ Offline, Client needs update, or No picture.
 
 ## Unverified
 
-Rates, sizes, and the 512 KB cap are estimates. Exclusive-fullscreen games and
-copy-protected video may capture as black. The first build is a thin end-to-end
-slice on a real PC; measurements that disprove these numbers amend this ADR.
+Nothing here has run on a Windows PC. Exclusive-fullscreen games and
+copy-protected video may capture as black, and the mouse pointer may be absent
+from frames unless the Client draws it. Rates, sizes, and the 512 KB cap are
+estimates: a stand-in encoder on a Linux desktop put the enlarged tier near a
+fifth of one CPU core, almost all of it shrinking the image, and a worst-case
+1280x720 frame just under the cap. The first build is a thin end-to-end slice
+on a real PC; measurements that disprove these numbers amend this ADR.
 
 ## Rejected alternatives
 
