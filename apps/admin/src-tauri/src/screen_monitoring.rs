@@ -77,6 +77,16 @@ impl ScreenCapture {
             Self::Grid => "grid",
         }
     }
+
+    /// The shortest gap the Admin accepts between two frames at this tier,
+    /// or `None` when it wants no frames. Below the nominal interval (grid:
+    /// 2 fps, 500 ms) so a Client's jitter is not thinned away.
+    fn min_frame_gap(self) -> Option<Duration> {
+        match self {
+            Self::Off => None,
+            Self::Grid => Some(Duration::from_millis(400)),
+        }
+    }
 }
 
 /// Who is watching what: the switch and each open viewer's tiles on screen.
@@ -113,6 +123,8 @@ pub struct ScreenFeeds {
     frames: broadcast::Sender<(String, Bytes)>,
     /// PCs whose latest heartbeat reported Screen Monitoring support.
     supported: Arc<Mutex<HashSet<String>>>,
+    /// PCs with an open capture socket; a second one is refused.
+    capturing: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ScreenFeeds {
@@ -123,6 +135,7 @@ impl ScreenFeeds {
             wanted: watch::Sender::new(Wanted::default()),
             frames: broadcast::channel(FRAME_RING).0,
             supported: Arc::default(),
+            capturing: Arc::default(),
         }
     }
 
@@ -202,6 +215,32 @@ impl ScreenFeeds {
     }
 }
 
+/// A PC's one capture socket, from upgrade until the relay ends (or the
+/// upgrade fails); `None` from [`CaptureClaim::take`] while another holds it.
+struct CaptureClaim(ScreenFeeds, String);
+
+impl CaptureClaim {
+    fn take(feeds: &ScreenFeeds, pc_id: String) -> Option<Self> {
+        let mut capturing = feeds
+            .capturing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        capturing
+            .insert(pc_id.clone())
+            .then(|| Self(feeds.clone(), pc_id))
+    }
+}
+
+impl Drop for CaptureClaim {
+    fn drop(&mut self) {
+        self.0
+            .capturing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.1);
+    }
+}
+
 /// Removes a viewer's tiles when its socket ends, however it ends.
 struct ViewerGuard(ScreenFeeds, u64);
 
@@ -245,19 +284,29 @@ async fn capture_socket(
         Ok(None) => return (StatusCode::UNAUTHORIZED, "unknown device").into_response(),
         Err(error) => return error.into_response(),
     };
+    // A bound MAC is accepted from any address, so this cannot tell the real
+    // Client from an impostor; it stops a late one displacing the first.
+    let Some(claim) = CaptureClaim::take(&state.feeds, pc_id) else {
+        return (StatusCode::CONFLICT, "this PC already has a capture socket").into_response();
+    };
+    // The cap applies as each frame header is read, before any payload is
+    // buffered; the library default is 64 MiB.
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| relay_capture(socket, pc_id, state.feeds))
+        .on_upgrade(move |socket| relay_capture(socket, claim, state.feeds))
 }
 
-/// Tell the Client its wanted tier whenever it changes, and publish every
-/// binary message it sends as that PC's newest Screen Frame. On `off` the
-/// Admin says so and closes the socket.
-async fn relay_capture(mut socket: WebSocket, pc_id: String, feeds: ScreenFeeds) {
+/// Tell the Client its wanted tier whenever it changes, and publish the
+/// binary messages it sends as that PC's newest Screen Frames, discarding
+/// any the Admin does not want right now or that come faster than the
+/// wanted tier's rate. On `off` the Admin says so and closes the socket.
+async fn relay_capture(mut socket: WebSocket, claim: CaptureClaim, feeds: ScreenFeeds) {
+    let pc_id = &claim.1;
     let mut changes = feeds.wanted.subscribe();
     let mut told = None;
+    let mut last_published: Option<tokio::time::Instant> = None;
     loop {
-        let wanted = changes.borrow_and_update().capture(&pc_id);
+        let wanted = changes.borrow_and_update().capture(pc_id);
         if told != Some(wanted) {
             if socket
                 .send(Message::Text(wanted.as_str().into()))
@@ -276,8 +325,15 @@ async fn relay_capture(mut socket: WebSocket, pc_id: String, feeds: ScreenFeeds)
             changed = changes.changed() => if changed.is_err() { return },
             message = socket.recv() => match message {
                 Some(Ok(Message::Binary(jpeg))) => {
-                    // No receivers is fine: nobody is watching right now.
-                    let _ = feeds.frames.send((pc_id.clone(), jpeg));
+                    // Judged by the wanted state now, which may have changed
+                    // since the Client was last told.
+                    let gap = changes.borrow().capture(pc_id).min_frame_gap();
+                    let now = tokio::time::Instant::now();
+                    if gap.is_some_and(|gap| last_published.is_none_or(|at| now - at >= gap)) {
+                        last_published = Some(now);
+                        // No receivers is fine: nobody is watching right now.
+                        let _ = feeds.frames.send((pc_id.clone(), jpeg));
+                    }
                 }
                 Some(Ok(_)) => {}
                 Some(Err(_)) | None => return,
@@ -1090,31 +1146,27 @@ mod tests {
         transcript.note("first frames", &first);
         assert_eq!(first, ["pc-01pc-01 first", "pc-02pc-02 first"]);
 
-        // Each round both PCs send ten frames while the viewer is busy, then
-        // it acknowledges pc-01 only: it gets pc-01's newest, and nothing of
-        // pc-02, whose first frame is still unacknowledged.
+        // Each round both PCs send three frames at the grid rate while the
+        // viewer is busy, then it acknowledges pc-01 only: it gets pc-01's
+        // newest, and nothing of pc-02, whose first frame is still
+        // unacknowledged.
         for round in 0..3 {
-            send_frames(
-                &mut capture01,
-                (0..10).map(|n| format!("pc-01 {round}.{n}")),
-            )
-            .await;
-            send_frames(
-                &mut capture02,
-                (0..10).map(|n| format!("pc-02 {round}.{n}")),
-            )
-            .await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            for n in 0..3 {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                send_frames(&mut capture01, [format!("pc-01 {round}.{n}")]).await;
+                send_frames(&mut capture02, [format!("pc-02 {round}.{n}")]).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
             ack(&mut viewer, "pc-01").await;
             let next = frames_within(&mut viewer, Duration::from_millis(300)).await;
             transcript.note(&format!("round {round}: after acknowledging pc-01"), &next);
-            assert_eq!(next, [format!("pc-01pc-01 {round}.9")]);
+            assert_eq!(next, [format!("pc-01pc-01 {round}.2")]);
         }
         ack(&mut viewer, "pc-02").await;
         let next = frames_within(&mut viewer, Duration::from_millis(300)).await;
         transcript.note("after acknowledging pc-02", &next);
         transcript.write("slow-viewer");
-        assert_eq!(next, ["pc-02pc-02 2.9"]);
+        assert_eq!(next, ["pc-02pc-02 2.2"]);
     }
 
     #[tokio::test]
@@ -1216,6 +1268,252 @@ mod tests {
         assert!(closed);
         assert_eq!(capture_told.as_deref(), Some("off"));
         assert_eq!(wanted_after, ["off", "off"]);
+    }
+
+    #[tokio::test]
+    async fn a_second_capture_socket_for_a_pc_is_refused_and_the_first_keeps_working() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        let (mut viewer, mut capture01, _capture02) = watching_two(&admin).await;
+
+        // Another LAN device poses as pc-01 with its bound MAC.
+        let impostor = open_capture(&admin).await.err();
+        transcript.note("impostor posing as pc-01 refused with", impostor);
+        assert_eq!(impostor, Some(409));
+        send_frames(&mut capture01, ["pc-01 real".to_owned()]).await;
+        let after = frames_within(&mut viewer, Duration::from_millis(300)).await;
+        transcript.note("first socket's frame after the refusal", &after);
+        assert_eq!(after, ["pc-01pc-01 real"]);
+
+        // Once the first socket ends, the PC can be claimed again.
+        capture01.close(None).await.expect("capture should close");
+        drop(capture01);
+        let deadline = tokio::time::Instant::now() + WAIT;
+        let reclaimed = loop {
+            match open_capture(&admin).await {
+                Ok(socket) => break Ok(socket),
+                Err(409) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(status) => break Err(status),
+            }
+        };
+        transcript.note(
+            "after the first closed, a new socket opened",
+            reclaimed.is_ok(),
+        );
+        transcript.write("one-capture-socket");
+        assert!(reclaimed.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_message_over_the_cap_ends_the_capture_socket_and_one_under_is_relayed() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        let (mut viewer, mut capture01, mut capture02) = watching_two(&admin).await;
+
+        // Exactly the cap goes through.
+        capture01
+            .send(tungstenite::Message::Binary(
+                vec![b'j'; super::MAX_FRAME_BYTES].into(),
+            ))
+            .await
+            .expect("frame at the cap should send");
+        let at_cap = next_frame(&mut viewer).await.len();
+        transcript.note("viewer message for a frame at the cap (bytes)", at_cap);
+        assert_eq!(at_cap, 1 + "pc-01".len() + super::MAX_FRAME_BYTES);
+
+        // pc-02 announces a 64 MiB message: only the frame header is written,
+        // so a close means the Admin refused it before buffering any of it.
+        let header = {
+            let mut header = vec![0x82, 0x80 | 127];
+            header.extend_from_slice(&(64u64 << 20).to_be_bytes());
+            header.extend_from_slice(&[1, 2, 3, 4]); // mask key
+            header
+        };
+        let tokio_tungstenite::MaybeTlsStream::Plain(tcp) = capture02.get_mut() else {
+            panic!("plain TCP expected");
+        };
+        tokio::io::AsyncWriteExt::write_all(tcp, &header)
+            .await
+            .expect("header should write");
+        let header_only_closed = closed_by_admin(&mut capture02).await;
+        transcript.note(
+            "64 MiB header, no payload: socket closed",
+            header_only_closed,
+        );
+        assert!(header_only_closed);
+
+        // One byte over the cap ends pc-01's socket; nothing reaches the viewer.
+        ack(&mut viewer, "pc-01").await;
+        let _ = capture01
+            .send(tungstenite::Message::Binary(
+                vec![b'x'; super::MAX_FRAME_BYTES + 1].into(),
+            ))
+            .await;
+        let over_closed = closed_by_admin(&mut capture01).await;
+        let relayed = frames_within(&mut viewer, Duration::from_millis(300)).await;
+        transcript.note("one byte over the cap: socket closed", over_closed);
+        transcript.note("one byte over the cap: frames relayed", relayed.len());
+        transcript.write("frame-size-cap");
+        assert!(over_closed);
+        assert!(relayed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn frames_for_a_pc_nobody_watches_never_reach_a_viewer() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        let [pc01, pc02, _] = ScreenMonitoringFixture::MACS;
+        assert!(admin.set_enabled(true).await.status().is_success());
+        let mut viewer = open_viewer(&admin).await.expect("viewer should open");
+        show(&mut viewer, &["pc-01"]).await;
+        assert_eq!(wanted_soon(&admin, pc01, "grid").await, "grid");
+        let mut capture01 = open_capture_as(&admin, pc01).await.expect("pc-01 capture");
+        assert_eq!(told(&mut capture01).await.as_deref(), Some("grid"));
+
+        // A device posing as pc-02, which nobody watches, sends frames anyway,
+        // and pc-01 keeps sending after its tile leaves the screen.
+        // Sends may fail once the Admin closes the socket.
+        async fn send_anyway(capture: &mut Ws, label: &str) {
+            for n in 0..20 {
+                let body = format!("unasked {label} {n}").into_bytes();
+                let _ = capture
+                    .send(tungstenite::Message::Binary(body.into()))
+                    .await;
+            }
+        }
+        let mut impostor02 = open_capture_as(&admin, pc02).await.expect("pc-02 upgrade");
+        send_anyway(&mut impostor02, "pc-02").await;
+        let impostor_told = told(&mut impostor02).await;
+        show(&mut viewer, &[]).await;
+        assert_eq!(wanted_soon(&admin, pc01, "off").await, "off");
+        send_anyway(&mut capture01, "pc-01").await;
+
+        // Both tiles come on screen: no frame sent while unwatched shows up.
+        show(&mut viewer, &["pc-01", "pc-02"]).await;
+        let received = frames_within(&mut viewer, Duration::from_millis(500)).await;
+        transcript.note("pc-02 impostor told", &impostor_told);
+        transcript.note("frames received once both tiles are on screen", &received);
+        transcript.write("unwatched-frames");
+        assert_eq!(impostor_told.as_deref(), Some("off"));
+        assert!(
+            received.iter().all(|frame| !frame.contains("unasked")),
+            "{received:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn frames_faster_than_the_grid_rate_are_thinned() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        let (mut viewer, mut capture01, _capture02) = watching_two(&admin).await;
+
+        // 20 fps for 2 s, the viewer acknowledging every frame at once.
+        let sender = tokio::spawn(async move {
+            for n in 0..40 {
+                send_frames(&mut capture01, [format!("frame {n}")]).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            capture01
+        });
+        let mut received = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_millis(2100), async {
+            while let Some(Ok(message)) = viewer.next().await {
+                if let tungstenite::Message::Binary(frame) = message {
+                    received.push(String::from_utf8_lossy(&frame[6..]).into_owned());
+                    ack(&mut viewer, "pc-01").await;
+                }
+            }
+        })
+        .await;
+        let _capture01 = sender.await.expect("sender");
+        transcript.note("40 frames sent at 20 fps; relayed", &received);
+        transcript.write("rate-thinned");
+        // About 2 fps over 2 s, with slack for timing.
+        assert!((3..=6).contains(&received.len()), "{received:?}");
+    }
+
+    /// Row count of every table, and how many cells contain `marker`.
+    async fn database_census(pool: &sqlx::SqlitePool, marker: &str) -> (Vec<(String, i64)>, i64) {
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("tables");
+        let mut counts = Vec::new();
+        let mut hits = 0;
+        for table in tables {
+            let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM \"{table}\""))
+                .fetch_one(pool)
+                .await
+                .expect("count");
+            let columns: Vec<String> =
+                sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                    .fetch_all(pool)
+                    .await
+                    .expect("columns");
+            for column in columns {
+                let found: i64 = sqlx::query_scalar(&format!(
+                    "SELECT count(*) FROM \"{table}\" WHERE instr(CAST(\"{column}\" AS BLOB), CAST(? AS BLOB)) > 0"
+                ))
+                .bind(marker)
+                .fetch_one(pool)
+                .await
+                .expect("scan");
+                hits += found;
+            }
+            counts.push((table, count));
+        }
+        (counts, hits)
+    }
+
+    #[tokio::test]
+    async fn watching_leaves_no_screen_data_or_new_rows_in_the_database() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        let marker = "SCREEN-FRAME-MARKER";
+        let (before, _) = database_census(&admin.pool, marker).await;
+
+        let (mut viewer, mut capture01, mut capture02) = watching_two(&admin).await;
+        // Setup writes the switch and its audit row, and two PCs come online.
+        let (after_switch, _) = database_census(&admin.pool, marker).await;
+        for n in 0..30 {
+            send_frames(&mut capture01, [format!("{marker} pc-01 {n}")]).await;
+            send_frames(&mut capture02, [format!("{marker} pc-02 {n}")]).await;
+            for frame in frames_within(&mut viewer, Duration::from_millis(30)).await {
+                ack(&mut viewer, &frame[..5]).await;
+            }
+        }
+        drop(viewer);
+        let (after, hits) = database_census(&admin.pool, marker).await;
+        let grown: Vec<_> = before
+            .iter()
+            .zip(&after)
+            .filter(|(old, new)| old.1 != new.1)
+            .map(|(old, new)| (old.0.clone(), old.1, new.1))
+            .collect();
+        transcript.note(
+            "tables whose row count changed (table, before, after)",
+            &grown,
+        );
+        let audited: Vec<String> =
+            sqlx::query_scalar("SELECT event_type FROM audit_log ORDER BY created_at")
+                .fetch_all(&admin.pool)
+                .await
+                .expect("audit events");
+        transcript.note("audit events (all from setup)", &audited);
+        transcript.note("cells containing the frame marker", hits);
+        transcript.write("no-screen-data-stored");
+        assert_eq!(after, after_switch, "watching itself wrote rows");
+        assert_eq!(hits, 0);
+        assert!(
+            grown
+                .iter()
+                .all(|(table, ..)| table == "audit_log" || table == "settings"),
+            "{grown:?}"
+        );
     }
 
     #[tokio::test]

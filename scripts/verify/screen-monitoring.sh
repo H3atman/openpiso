@@ -21,7 +21,16 @@
 # per frame) against pc-01 feeding at 10 fps. Acknowledgement keeps the frame
 # age when shown flat and well under a second instead of a growing backlog.
 # Minimizing the window hides the tab: pc-01 goes off and no frames arrive;
-# restoring it resumes watching.
+# restoring it resumes watching. At the grid tier the Admin thins its 10 fps
+# to about 2.5 fps (#59), so this is no longer a stress run until #57.
+# Guards (#59, screen-monitoring-guards.ts): an impostor posing as pc-01 is
+# refused (409) while pc-01 keeps feeding; a squatter holding pc-04 gets the
+# real pc-04 refused; 20 fps from pc-02 reaches the viewer at about the grid
+# rate; a frame exactly at the 512 KB cap is relayed and one byte over closes
+# pc-03's socket; frames an impostor sends for unwatched pc-05 never reach a
+# viewer. The real page shows pc-01's picture and No picture for pc-03 and
+# pc-04 (screens-guards). No frame bytes reach the database or data
+# directory, and the section adds no rows beyond PC online/offline audits.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -229,5 +238,57 @@ check "hidden tab: no frames after a 1 s grace; shown again: frames resume" "$ou
   '.framesWhileHidden == 0 and .framesAfterShown >= 5'
 check "hidden tab: pc-01 went off and came back to grid" "$slow/grid-fleet.json" \
   '.["pc-01"].transitions == ["grid", "off", "grid"]'
+
+# --- Guards (#59): one capture socket per PC, size cap, unasked and fast frames.
+guards="$out/guards"
+mkdir -p "$guards"
+marker="SM59-FRAME-MARKER"
+# row_counts <file>: every table's row count, as {table: count}.
+row_counts() {
+  sqlite3 -readonly "$db" "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'" |
+    while read -r table; do echo "{\"$table\": $(sqlite3 -readonly "$db" "SELECT count(*) FROM \"$table\"")}"; done |
+    jq -s 'add' >"$1"
+}
+row_counts "$guards/rows-before.json"
+audit_before=$(sqlite3 -readonly "$db" "SELECT coalesce(max(rowid), 0) FROM audit_log")
+bun "$here/screen-monitoring-guards.ts" "$guards" "$frame" "$cookie" $((512 * 1024)) "$marker" \
+  "$mac" 02:00:00:00:56:02 02:00:00:00:56:03 02:00:00:00:56:04 02:00:00:00:56:05 >"$guards/guards.log" 2>&1 &
+guard_stands=$!
+for _ in $(seq 600); do [[ -s $guards/guards.json ]] && break; kill -0 "$guard_stands" 2>/dev/null || break; sleep 0.1; done
+cat "$guards/guards.log"
+if bun "$shot" "$jar" goto /admin/screens wait "PC 04" until "$(tile_img pc-01)" \
+  until "document.querySelector('[data-pc=\"pc-03\"]').innerText.includes('No picture')" \
+  until "document.querySelector('[data-pc=\"pc-04\"]').innerText.includes('No picture')" \
+  shot screens-guards text screens-guards >"$guards/shot.log" 2>&1; then
+  echo "ok   real Screens page: pc-01 picture, No picture for closed pc-03 and refused pc-04"
+else
+  echo "FAIL guards Screens page run ($guards/shot.log)" >&2; cat "$guards/shot.log" >&2; failures=$((failures + 1))
+fi
+touch "$guards/guards.stop"
+wait "$guard_stands"
+gj="$guards/guards.json"
+check "guards: impostor posing as pc-01 refused, pc-01 kept feeding" "$gj" \
+  '.impostor_01_status == 409 and .pc_01_frames_after_impostor >= 2'
+check "guards: squatter holds pc-04, the real pc-04 refused" "$gj" '.real_04_status == 409 and .squatter_04_told == ["grid"]'
+check "guards: 20 fps thinned to about the grid rate" "$gj" \
+  '.fast_02_sent >= 70 and .fast_02_received_fps >= 1.5 and .fast_02_received_fps <= 3'
+check "guards: a frame at the cap relayed whole" "$gj" '.at_cap_relayed_bytes == [524288]'
+check "guards: one byte over the cap closed pc-03, nothing relayed" "$gj" \
+  '.over_cap_03_close_code != null and .pc_03_frames_after_over_cap == 0'
+check "guards: unwatched pc-05 impostor told off; its frames never reached the viewer" "$gj" \
+  '.impostor_05_told == ["off"] and .impostor_05_closed and .unasked_05_received == 0'
+row_counts "$guards/rows-after.json"
+jq -n --slurpfile a "$guards/rows-before.json" --slurpfile b "$guards/rows-after.json" \
+  '[$b[0] | to_entries[] | select(.value != $a[0][.key]) | {table: .key, before: $a[0][.key], after: .value}]' \
+  >"$guards/rows-changed.json"
+sqlite3 -readonly -json "$db" "SELECT event_type, count(*) AS n FROM audit_log WHERE rowid > $audit_before GROUP BY event_type" \
+  >"$guards/new-audit.json"
+cat "$guards/rows-changed.json" "$guards/new-audit.json"
+check "guards: only the audit log grew" "$guards/rows-changed.json" 'all(.[]; .table == "audit_log")'
+check "guards: new audit rows are only PCs coming online or going offline" "$guards/new-audit.json" \
+  'all(.[]; .event_type == "pc_came_online" or .event_type == "pc_went_offline")'
+if grep -rlaF "$marker" "$OPENPISO_RUN_DIR/data" >"$guards/marker-files.txt"; then
+  echo "FAIL frame bytes found on disk: $(cat "$guards/marker-files.txt")" >&2; failures=$((failures + 1))
+else echo "ok   guards: no frame bytes in the database or data directory"; fi
 
 (( failures == 0 )) && echo PASS || { echo "FAIL ($failures)"; exit 1; }

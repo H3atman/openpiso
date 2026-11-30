@@ -1413,14 +1413,19 @@ socket reports that PC's tile on screen. Watching writes no Audit Log entry.
 A WebSocket upgrade from the Client, opened only after the Client is told
 `"grid"` on its event stream or heartbeat. The PC is identified by the
 bound `X-OpenPiso-Mac` header alone (`401` without it or for an unknown MAC).
-Frames are not evidence: a MAC is spoofable.
+Frames are not evidence: a MAC is spoofable. Each PC has at most one capture
+socket: while one is open, another for the same PC is refused with `409` and
+the first keeps working. This stops a late impostor displacing the Client,
+not one that connects first.
 
 - Admin to Client: a text message with the wanted tier (`"grid"`) when the
   socket opens and whenever it changes. On `"off"` the Admin closes the
   socket. Turning the switch off closes every capture socket.
 - Client to Admin: one binary message per Screen Frame, a JPEG (about 480 px
   wide, about 2 fps for `grid`). The socket's maximum message and frame size
-  is 512 KB.
+  is 512 KB; a larger one closes the socket before its payload is read. The
+  Admin discards frames for a PC it does not want right now and frames less
+  than 400 ms after the last one it kept at `grid`.
 - The Client stops capturing on `"off"` from either path and whenever the
   socket drops. If it is still told `"grid"`, it reconnects after 5 seconds.
 
