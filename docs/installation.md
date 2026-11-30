@@ -566,6 +566,39 @@ excluded from Backups, so a restored Admin gets a new Installation ID when
 Telemetry resumes. Development and fork builds without the project token
 cannot send. This is an explicit privacy tradeoff of the always-on decision.
 
+## Screen Monitoring (ADR-0094)
+
+Screen Monitoring ships off; the owner turns it on in Settings → Security (see
+the owner guide's Screen Monitoring page). It needs no install step and opens
+**no port on the PCs**: the Client dials out to the Admin's existing `:3210`
+(the same TCP rule as the device API above) and the browser uses `:8080`. No
+traffic leaves the LAN.
+
+Capture runs only for PCs whose tile is on an open Screens page, so cost
+scales with what the owner looks at, not with the shop's size. Figures
+measured in the #62 trial (Windows 10 Pro VM, 1024x768 display, 2 vCPUs, no
+GPU, Client as a standard user):
+
+| Measured | Value |
+|---|---|
+| Grid frame (341x256 JPEG, q70) | Lock ~8.5 KB, desktop ~8.4 KB, mostly black shell ~4.8 KB |
+| Grid rate | 2 frames per second |
+| Client CPU, not watched | 0.5% of one core |
+| Client CPU, watched at the grid tier | 0.9% of one core |
+| Client working set | 42 to 52 MB |
+
+At those sizes one watched grid tile is about 17 KB/s, so 50 tiles on screen
+at once are about 850 KB/s (about 7 Mbit/s) from the PCs into the Admin, and
+the same again from the Admin to each open Screens page. A 100 Mbit/s switched
+LAN carries that easily; a Screens page on Wi-Fi is the tighter link.
+
+Not yet measured: a shop PC (#54). Larger displays make larger grid frames
+(a 1920x1080 screen shrinks to 480x270 instead of 341x256). The enlarged tier
+(one PC, about 10 fps at up to 1280 px) has not run on Windows; its frames
+were estimated at 40 to 50 KB, about 0.5 MB/s for that one PC. Admin CPU for
+the relay was not measured. Exclusive-fullscreen games and copy-protected
+video may capture black.
+
 ## Planned Remote Control deployment (ADR-0075)
 
 Remote Control ships disabled. Do not enable it until one production PC passes

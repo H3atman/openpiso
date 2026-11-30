@@ -60,7 +60,9 @@ and encodes JPEG itself.
 - **Browser to Admin**: the Screens page opens one WebSocket on `:8080` that
   carries every PC's frames tagged by PC id. The page reports which tiles are on
   screen and which PC is enlarged. "The owner is watching" means this socket is
-  open; closing, navigating away, hiding the tab, or Owner Session end stops it.
+  open and reports something on screen; closing, navigating away, or Owner
+  Session end closes it, and hiding the tab reports nothing on screen until
+  the tab is shown again.
 - **Browser socket authority**: the upgrade requires a live Owner Session and
   an `Origin` equal to the Web Admin's exact origin, port included. The
   mutation-only Origin and CSRF check does not cover an upgrade, and the owner
@@ -116,7 +118,11 @@ as a standard user) settled these for a plain desktop:
 - A grid frame (341x256 from 1024x768) is about 8.5 KB, and 4.8 KB for the
   mostly black shell. Grid capture cost the Client under 1% of one core. The
   enlarged tier was not built at the trial; the same screens encoded whole come
-  to about 40 to 50 KB, far under the cap. It has not yet run on Windows.
+  to about 40 to 50 KB, far under the cap. It was built afterwards (#57); its
+  Client pace (100 ms, 1280 px) is exercised only by a debug test with a fake
+  1280x720 source, and it has not yet run on Windows. Exclusive-fullscreen
+  games and copy-protected video remain untested pending a real shop PC
+  (#54).
 
 ## Rejected alternatives
 

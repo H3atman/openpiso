@@ -1423,7 +1423,8 @@ not one that connects first.
 
 - Admin to Client: a text message with the wanted tier (`"grid"` or
   `"enlarged"`) when the socket opens and whenever it changes; the Client
-  changes tier on the same socket. On `"off"` the Admin closes the socket.
+  changes tier on the same socket. On `"off"` the Admin sends `"off"` and
+  closes the socket.
   Turning the switch off closes every capture socket.
 - Client to Admin: one binary message per Screen Frame, a JPEG: at most 480 px
   wide at about 2 fps for `grid`, at most 1280 px wide at about 10 fps for
@@ -1433,7 +1434,8 @@ not one that connects first.
   frames less than 400 ms (`grid`) or 80 ms (`enlarged`) after the last one it
   kept, judged by the tier wanted when the frame arrives.
 - The Client stops capturing on `"off"` from either path and whenever the
-  socket drops. If it is still told `"grid"`, it reconnects after 5 seconds.
+  socket drops. If it is still told `"grid"` or `"enlarged"`, it reconnects
+  after 5 seconds.
 
 ### Viewer socket: `GET /web-admin/screens/feed` (`:8080`)
 

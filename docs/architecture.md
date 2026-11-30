@@ -350,6 +350,49 @@ checklist; the "test acceptor" endpoint at `POST /web-admin/coin-device/test`
 opens the configured port (set pin left inhibited, fail-closed) and
 reports availability without accepting coins.
 
+### Screen Monitoring (ADR-0094)
+
+View-only Screen Feeds from the Client to the Web Admin, separate from Remote
+Control. Everything lives in `apps/admin/src-tauri/src/screen_monitoring.rs`
+(Admin), `apps/client/src-tauri/src/screen_capture.rs` (Client), and
+`apps/web-admin/src/lib/pages/ScreensPage.svelte` (page).
+
+```text
+ Screens page ──viewer socket :8080──▶ Admin (ScreenFeeds, memory only) ◀──capture socket :3210── Client
+   visible / enlarged / ack  ▲                │ wanted state per PC                       ▲
+   ◀── [id len][PC id][JPEG] │                └─ heartbeat response + every pc.updated ───┘
+```
+
+- **Switch.** `settings.screen_monitoring_enabled`, absent means off. While
+  off, both sockets and the tile list answer `403` and every PC is told `off`.
+  Turning it off closes every socket.
+- **Wanted state.** `ScreenFeeds` holds each open viewer's last report (tiles
+  on screen, enlarged PC). A PC is `enlarged` if any viewer enlarged it, else
+  `grid` if any viewer has its tile on screen, else `off`. The value rides on
+  every heartbeat response and every `pc.updated` event, and a per-PC change
+  stream pushes a fresh `pc.updated` when it changes, so a stream that fell
+  behind the shared queue still learns it.
+- **On demand.** The Client opens the capture socket only while told
+  something other than `off`. The Admin tells the tier down the socket on
+  open and on every change; the Client switches pace on the same socket (grid
+  500 ms at ≤480 px, enlarged 100 ms at ≤1280 px, JPEG q70 from Desktop
+  Duplication). On `off` the Admin closes the socket and the Client stops;
+  if the socket drops while still wanted, the Client reopens it after 5 s. The
+  Client opens no listener.
+- **Capture guards.** One capture socket per PC (`409` for a second). The PC
+  is found by bound MAC alone, so frames are not evidence. 512 KB message and
+  frame cap. Frames for a PC not wanted right now, or faster than the current
+  tier (400 ms grid, 80 ms enlarged), are discarded on receipt.
+- **Fan-out.** Kept frames go into one in-memory broadcast ring (128). Each
+  viewer relay forwards only its own watched PCs, newest frame wins by
+  acknowledgement: one unacknowledged frame per PC, later ones replace the
+  held one. The relay re-checks the Owner Session every second and closes on
+  expiry; frames and acks are not human input.
+- **Nothing durable.** No table, file, or Audit Log entry holds frames or
+  watching; only the switch change is audited
+  (`screen_monitoring_settings_updated`). Client support
+  (`screen_monitoring_supported` on the heartbeat) is in memory too.
+
 ### PC Monitoring Check now — Host Reachability tracer bullet (ADR-0076)
 
 The first PC Monitoring increment ships the non-mutating **Check now**
