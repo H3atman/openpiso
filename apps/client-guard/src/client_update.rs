@@ -67,6 +67,16 @@ struct AttemptRecord {
     unix_seconds: u64,
 }
 
+impl AttemptRecord {
+    /// A record from the future (the clock went backwards) is not young, so it
+    /// cannot hold anything back forever.
+    fn younger_than(&self, window: Duration) -> bool {
+        unix_seconds()
+            .checked_sub(self.unix_seconds)
+            .is_some_and(|age| age < window.as_secs())
+    }
+}
+
 /// The staging folder, `$INSTDIR\update`: the installer, the Update Cover
 /// executable, the attempt record and the `client-up` marker live here.
 ///
@@ -91,12 +101,24 @@ fn unix_seconds() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
-/// The last attempt at `named_version`. A missing or unreadable record, or one
-/// for another version, reads as no record.
-fn attempt_for(named_version: &str) -> Option<AttemptRecord> {
+/// The last attempt, at any version. A missing or unreadable record reads as
+/// no record.
+fn last_attempt() -> Option<AttemptRecord> {
     let raw = fs::read_to_string(attempt_path().ok()?).ok()?;
-    let record: AttemptRecord = serde_json::from_str(&raw).ok()?;
-    (record.named_version == named_version).then_some(record)
+    serde_json::from_str(&raw).ok()
+}
+
+/// The last attempt at `named_version`; one for another version reads as no
+/// record.
+fn attempt_for(named_version: &str) -> Option<AttemptRecord> {
+    last_attempt().filter(|record| record.named_version == named_version)
+}
+
+/// Whether an attempt was recorded less than `window` ago, at any version. A
+/// Guard that starts while this holds was most likely started by that
+/// attempt's installer, which leaves the Client stopped.
+pub fn attempted_within(window: Duration) -> bool {
+    last_attempt().is_some_and(|record| record.younger_than(window))
 }
 
 /// Whether an attempt at `named_version` was recorded at all.
@@ -108,11 +130,7 @@ pub fn attempt_recorded(named_version: &str) -> bool {
 /// from the future (the clock went backwards) is not recent, so it cannot
 /// block an update forever.
 pub fn attempt_cooldown_active(named_version: &str, cooldown: Duration) -> bool {
-    attempt_for(named_version).is_some_and(|record| {
-        unix_seconds()
-            .checked_sub(record.unix_seconds)
-            .is_some_and(|age| age < cooldown.as_secs())
-    })
+    attempt_for(named_version).is_some_and(|record| record.younger_than(cooldown))
 }
 
 fn record_attempt(named_version: &str) -> Result<(), String> {
