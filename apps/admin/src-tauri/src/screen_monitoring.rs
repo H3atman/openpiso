@@ -1,19 +1,25 @@
 //! Screen Monitoring relay (ADR-0094).
 //!
 //! A shop-wide switch in Settings, off by default, gates everything. While it
-//! is on and an Owner has the Screens page open, every PC is wanted at `grid`;
-//! otherwise `off`. The wanted state rides on every per-PC event stream update
-//! and every heartbeat response ([`ScreenFeeds::wanted`]). A Client told
-//! `grid` opens a capture socket on `:3210`, is told the tier or `off` down
-//! it, and sends Screen Frames up as binary JPEG messages. The Screens page
-//! holds one viewer socket on `:8080` and receives every PC's frames, each
-//! prefixed with its PC id.
+//! is on, a PC is wanted at `grid` exactly while some open Screens page
+//! reports that PC's tile on screen; otherwise `off`. The wanted state rides
+//! on every per-PC event stream update and every heartbeat response
+//! ([`ScreenFeeds::wanted`]). A Client told `grid` opens a capture socket on
+//! `:3210`, is told the tier or `off` down it, and sends Screen Frames up as
+//! binary JPEG messages. The Screens page lists its tiles from
+//! `GET /web-admin/screens`, holds one viewer socket on `:8080`, reports its
+//! tiles on screen up it, and receives those PCs' frames, each prefixed with
+//! its PC id.
 //!
 //! Screen Frames live only in this process's memory, in a small broadcast
-//! ring; nothing is written to SQLite or disk. Watching writes no Audit Log
-//! entry; flipping the switch does.
+//! ring; nothing is written to SQLite or disk. Which Clients support Screen
+//! Monitoring is also memory only, refreshed by every heartbeat. Watching
+//! writes no Audit Log entry; flipping the switch does.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use axum::{
     body::Bytes,
@@ -27,6 +33,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::sync::{broadcast, watch};
@@ -42,8 +49,12 @@ use crate::{
 /// message and frame limit, because the library default is 64 MiB.
 const MAX_FRAME_BYTES: usize = 512 * 1024;
 
-/// Frames buffered per viewer before the oldest are dropped.
-const FRAME_RING: usize = 8;
+/// Frames buffered per viewer before the oldest are dropped: about a second
+/// of 50 PCs at 2 fps. The acknowledgement flow (#58) replaces this.
+const FRAME_RING: usize = 128;
+
+/// Most tiles one visibility report may name.
+const MAX_VISIBLE_TILES: usize = 512;
 
 /// The capture state the Admin wants from a PC. Serialized on the event
 /// stream and heartbeat as `screen_capture`; the enlarged tier comes later.
@@ -63,19 +74,40 @@ impl ScreenCapture {
     }
 }
 
+/// Who is watching what: the switch and each open viewer's tiles on screen.
 #[derive(Default)]
 struct Watching {
     enabled: bool,
-    viewers: usize,
+    next_viewer: u64,
+    viewers: HashMap<u64, HashSet<String>>,
 }
 
-/// The in-memory hub shared by both servers: the switch and viewer count
-/// decide the wanted state, Screen Frames flow up to viewers.
+/// The wanted state of the whole shop, republished on every change.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Wanted {
+    enabled: bool,
+    grid: BTreeSet<String>,
+}
+
+impl Wanted {
+    fn capture(&self, pc_id: &str) -> ScreenCapture {
+        if self.grid.contains(pc_id) {
+            ScreenCapture::Grid
+        } else {
+            ScreenCapture::Off
+        }
+    }
+}
+
+/// The in-memory hub shared by both servers: the switch and the viewers'
+/// tiles on screen decide the wanted state, Screen Frames flow up to viewers.
 #[derive(Clone)]
 pub struct ScreenFeeds {
     watching: Arc<Mutex<Watching>>,
-    wanted: watch::Sender<ScreenCapture>,
+    wanted: watch::Sender<Wanted>,
     frames: broadcast::Sender<(String, Bytes)>,
+    /// PCs whose latest heartbeat reported Screen Monitoring support.
+    supported: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ScreenFeeds {
@@ -83,8 +115,9 @@ impl ScreenFeeds {
     pub fn off() -> Self {
         Self {
             watching: Arc::default(),
-            wanted: watch::Sender::new(ScreenCapture::Off),
+            wanted: watch::Sender::new(Wanted::default()),
             frames: broadcast::channel(FRAME_RING).0,
+            supported: Arc::default(),
         }
     }
 
@@ -96,15 +129,45 @@ impl ScreenFeeds {
         Ok(feeds)
     }
 
-    /// What `pc_id` should capture right now. Every online PC is wanted while
-    /// anyone watches; per-tile visibility comes later.
-    pub fn wanted(&self, _pc_id: &str) -> ScreenCapture {
-        *self.wanted.borrow()
+    /// What `pc_id` should capture right now.
+    pub fn wanted(&self, pc_id: &str) -> ScreenCapture {
+        self.wanted.borrow().capture(pc_id)
     }
 
-    /// Wakes whenever the wanted state may have changed for any PC.
-    pub fn changes(&self) -> watch::Receiver<ScreenCapture> {
-        self.wanted.subscribe()
+    /// `pc_id`'s wanted state each time it changes (not its current value).
+    /// Rides a `watch`, which never drops its latest value.
+    pub fn changes_for(&self, pc_id: String) -> impl Stream<Item = ScreenCapture> + use<> {
+        let mut changes = self.wanted.subscribe();
+        let last = changes.borrow_and_update().capture(&pc_id);
+        futures_util::stream::unfold(
+            (changes, last, pc_id),
+            |(mut changes, last, pc_id)| async move {
+                loop {
+                    changes.changed().await.ok()?;
+                    let next = changes.borrow_and_update().capture(&pc_id);
+                    if next != last {
+                        return Some((next, (changes, next, pc_id)));
+                    }
+                }
+            },
+        )
+    }
+
+    /// Record what `pc_id`'s heartbeat said about Screen Monitoring support.
+    pub fn report_support(&self, pc_id: &str, supported: bool) {
+        let mut set = self.supported.lock().unwrap_or_else(PoisonError::into_inner);
+        if supported {
+            set.insert(pc_id.to_owned());
+        } else {
+            set.remove(pc_id);
+        }
+    }
+
+    fn supports(&self, pc_id: &str) -> bool {
+        self.supported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(pc_id)
     }
 
     fn enabled(&self) -> bool {
@@ -114,26 +177,29 @@ impl ScreenFeeds {
             .enabled
     }
 
-    fn update(&self, change: impl FnOnce(&mut Watching)) {
+    fn update<T>(&self, change: impl FnOnce(&mut Watching) -> T) -> T {
         let mut watching = self.watching.lock().unwrap_or_else(PoisonError::into_inner);
-        change(&mut watching);
-        let next = if watching.enabled && watching.viewers > 0 {
-            ScreenCapture::Grid
-        } else {
-            ScreenCapture::Off
+        let result = change(&mut watching);
+        let next = Wanted {
+            enabled: watching.enabled,
+            grid: if watching.enabled {
+                watching.viewers.values().flatten().cloned().collect()
+            } else {
+                BTreeSet::new()
+            },
         };
         self.wanted
-            .send_if_modified(|wanted| std::mem::replace(wanted, next) != next);
+            .send_if_modified(|wanted| std::mem::replace(wanted, next.clone()) != next);
+        result
     }
 }
 
-/// Decrements the viewer count when a viewer socket ends, however it ends.
-struct ViewerGuard(ScreenFeeds);
+/// Removes a viewer's tiles when its socket ends, however it ends.
+struct ViewerGuard(ScreenFeeds, u64);
 
 impl Drop for ViewerGuard {
     fn drop(&mut self) {
-        self.0
-            .update(|watching| watching.viewers = watching.viewers.saturating_sub(1));
+        self.0.update(|watching| watching.viewers.remove(&self.1));
     }
 }
 
@@ -180,36 +246,34 @@ async fn capture_socket(
 /// binary message it sends as that PC's newest Screen Frame. On `off` the
 /// Admin says so and closes the socket.
 async fn relay_capture(mut socket: WebSocket, pc_id: String, feeds: ScreenFeeds) {
-    let mut changes = feeds.changes();
+    let mut changes = feeds.wanted.subscribe();
+    let mut told = None;
     loop {
-        changes.borrow_and_update();
-        let wanted = feeds.wanted(&pc_id);
-        if socket
-            .send(Message::Text(wanted.as_str().into()))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        if wanted == ScreenCapture::Off {
-            let _ = socket.send(Message::Close(None)).await;
-            return;
-        }
-        loop {
-            tokio::select! {
-                changed = changes.changed() => {
-                    if changed.is_err() { return; }
-                    break;
-                }
-                message = socket.recv() => match message {
-                    Some(Ok(Message::Binary(jpeg))) => {
-                        // No receivers is fine: nobody is watching right now.
-                        let _ = feeds.frames.send((pc_id.clone(), jpeg));
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(_)) | None => return,
-                },
+        let wanted = changes.borrow_and_update().capture(&pc_id);
+        if told != Some(wanted) {
+            if socket
+                .send(Message::Text(wanted.as_str().into()))
+                .await
+                .is_err()
+            {
+                return;
             }
+            if wanted == ScreenCapture::Off {
+                let _ = socket.send(Message::Close(None)).await;
+                return;
+            }
+            told = Some(wanted);
+        }
+        tokio::select! {
+            changed = changes.changed() => if changed.is_err() { return },
+            message = socket.recv() => match message {
+                Some(Ok(Message::Binary(jpeg))) => {
+                    // No receivers is fine: nobody is watching right now.
+                    let _ = feeds.frames.send((pc_id.clone(), jpeg));
+                }
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => return,
+            },
         }
     }
 }
@@ -233,14 +297,15 @@ impl FromRef<OwnerState> for SqlitePool {
     }
 }
 
-/// The `:8080` routes, merged into the Web Admin server: the Settings switch
-/// and the viewer socket.
+/// The `:8080` routes, merged into the Web Admin server: the Settings switch,
+/// the Screens page's tile list, and the viewer socket.
 pub fn owner_router(pool: SqlitePool, owner_tokens: OwnerTokens, feeds: ScreenFeeds) -> Router {
     Router::new()
         .route(
             "/web-admin/screen-monitoring",
             get(get_switch).put(set_switch),
         )
+        .route("/web-admin/screens", get(list_tiles))
         .route("/web-admin/screens/feed", get(viewer_socket))
         .with_state(OwnerState {
             pool,
@@ -279,6 +344,53 @@ async fn set_switch(
     Ok(Json(Switch { enabled }))
 }
 
+/// Whether a tile can show a Screen Feed, or why it cannot.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TileFeed {
+    Available,
+    Offline,
+    /// Online, but its Client has not reported Screen Monitoring support.
+    ClientNeedsUpdate,
+}
+
+#[derive(Serialize)]
+struct Tile {
+    pc_id: String,
+    name: String,
+    feed: TileFeed,
+}
+
+/// `GET /web-admin/screens` — one tile per visible PC, in name order, so the
+/// grid never rearranges with session state. `403` while the switch is off.
+async fn list_tiles(
+    State(state): State<OwnerState>,
+    _session: OwnerSession,
+) -> Result<Response, AppError> {
+    if !state.feeds.enabled() {
+        return Ok(switched_off());
+    }
+    let tiles: Vec<Tile> = db::pcs(&state.pool)
+        .await?
+        .into_iter()
+        .map(|pc| {
+            let feed = if pc.status == "offline" {
+                TileFeed::Offline
+            } else if state.feeds.supports(&pc.id) {
+                TileFeed::Available
+            } else {
+                TileFeed::ClientNeedsUpdate
+            };
+            Tile {
+                pc_id: pc.id,
+                name: pc.name,
+                feed,
+            }
+        })
+        .collect();
+    Ok(Json(tiles).into_response())
+}
+
 async fn viewer_socket(
     State(state): State<OwnerState>,
     _session: OwnerSession,
@@ -300,16 +412,29 @@ async fn viewer_socket(
     ws.on_upgrade(move |socket| relay_viewer(socket, state.feeds))
 }
 
-/// Forward every Screen Frame as `[id length: u8][PC id][JPEG]` until the
-/// viewer leaves or the switch goes off.
+/// The page's report of its tiles on screen: the whole set, every time it
+/// changes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VisibilityReport {
+    visible: HashSet<String>,
+}
+
+/// Forward each Screen Frame of a PC whose tile this viewer has on screen as
+/// `[id length: u8][PC id][JPEG]`, until the viewer leaves, sends a report
+/// that is not a [`VisibilityReport`], or the switch goes off.
 async fn relay_viewer(mut socket: WebSocket, feeds: ScreenFeeds) {
     let mut frames = feeds.frames.subscribe();
-    let mut changes = feeds.changes();
-    feeds.update(|watching| watching.viewers += 1);
-    let _guard = ViewerGuard(feeds.clone());
+    let mut changes = feeds.wanted.subscribe();
+    let id = feeds.update(|watching| {
+        watching.next_viewer += 1;
+        watching.viewers.insert(watching.next_viewer, HashSet::new());
+        watching.next_viewer
+    });
+    let _guard = ViewerGuard(feeds.clone(), id);
+    let mut visible = HashSet::new();
     loop {
-        // With this viewer counted, `off` can only mean the switch is off.
-        if *changes.borrow_and_update() == ScreenCapture::Off {
+        if !changes.borrow_and_update().enabled {
             let _ = socket.send(Message::Close(None)).await;
             return;
         }
@@ -317,6 +442,7 @@ async fn relay_viewer(mut socket: WebSocket, feeds: ScreenFeeds) {
             changed = changes.changed() => if changed.is_err() { return },
             frame = frames.recv() => match frame {
                 Ok((pc_id, jpeg)) => {
+                    if !visible.contains(&pc_id) { continue }
                     let id = pc_id.as_bytes();
                     let Ok(id_len) = u8::try_from(id.len()) else { continue };
                     let mut message = Vec::with_capacity(1 + id.len() + jpeg.len());
@@ -331,6 +457,19 @@ async fn relay_viewer(mut socket: WebSocket, feeds: ScreenFeeds) {
                 Err(broadcast::error::RecvError::Closed) => return,
             },
             message = socket.recv() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    let report = serde_json::from_str::<VisibilityReport>(text.as_str())
+                        .ok()
+                        .filter(|report| report.visible.len() <= MAX_VISIBLE_TILES);
+                    let Some(report) = report else {
+                        let _ = socket.send(Message::Close(None)).await;
+                        return;
+                    };
+                    visible = report.visible;
+                    feeds.update(|watching| {
+                        watching.viewers.insert(id, visible.clone());
+                    });
+                }
                 Some(Ok(_)) => {}
                 Some(Err(_)) | None => return,
             },
@@ -419,6 +558,43 @@ mod tests {
             &[("x-openpiso-mac", ScreenMonitoringFixture::MAC)],
         )
         .await
+    }
+
+    async fn open_capture_as(admin: &ScreenMonitoringFixture, mac: &str) -> Result<Ws, u16> {
+        open(&admin.capture_url(), &[("x-openpiso-mac", mac)]).await
+    }
+
+    /// Report the tiles on screen, as the Screens page does.
+    async fn show(viewer: &mut Ws, pc_ids: &[&str]) {
+        let report = serde_json::json!({ "visible": pc_ids }).to_string();
+        viewer
+            .send(tungstenite::Message::Text(report.into()))
+            .await
+            .expect("visibility report should send");
+    }
+
+    /// The heartbeat wanted state for `mac`, polled until it says `want` or
+    /// [`WAIT`] passes; returns the last value seen.
+    async fn wanted_soon(admin: &ScreenMonitoringFixture, mac: &str, want: &str) -> String {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let seen = wanted(&admin.heartbeat_as(mac, true).await);
+            if seen == want || tokio::time::Instant::now() > deadline {
+                return seen;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The next binary message on a viewer socket.
+    async fn next_frame(viewer: &mut Ws) -> Vec<u8> {
+        loop {
+            match tokio::time::timeout(WAIT, viewer.next()).await {
+                Ok(Some(Ok(tungstenite::Message::Binary(frame)))) => return frame.to_vec(),
+                Ok(Some(Ok(_))) => {}
+                other => panic!("expected a frame, got {other:?}"),
+            }
+        }
     }
 
     /// `pc-01`'s event stream, yielding the `screen_capture` of each `pc.updated`.
@@ -551,6 +727,7 @@ mod tests {
         );
 
         let mut viewer = open_viewer(&admin).await.expect("viewer should open");
+        show(&mut viewer, &["pc-01"]).await;
         // The heartbeat above queued an `off` update; `grid` follows it.
         let streamed = stream.until("grid").await;
         let heartbeat = wanted(&admin.heartbeat().await);
@@ -566,11 +743,7 @@ mod tests {
             .send(tungstenite::Message::Binary(b"jpeg".to_vec().into()))
             .await
             .expect("frame should send");
-        let frame = match tokio::time::timeout(WAIT, viewer.next()).await {
-            Ok(Some(Ok(tungstenite::Message::Binary(frame)))) => frame,
-            other => panic!("expected a frame, got {other:?}"),
-        };
-        assert_eq!(&frame[..], b"\x05pc-01jpeg");
+        assert_eq!(&next_frame(&mut viewer).await[..], b"\x05pc-01jpeg");
 
         viewer.close(None).await.expect("viewer should close");
         let streamed = stream.until("off").await;
@@ -591,6 +764,8 @@ mod tests {
         let mut transcript = Transcript::default();
         assert!(admin.set_enabled(true).await.status().is_success());
         let mut viewer = open_viewer(&admin).await.expect("viewer should open");
+        show(&mut viewer, &["pc-01"]).await;
+        assert_eq!(wanted_soon(&admin, ScreenMonitoringFixture::MAC, "grid").await, "grid");
         let mut capture = open_capture(&admin).await.expect("capture should open");
         assert_eq!(told(&mut capture).await.as_deref(), Some("grid"));
 
@@ -621,7 +796,9 @@ mod tests {
         let mut stream = EventStream::open(&admin).await;
         assert_eq!(stream.next().await, "off");
 
-        let _viewer = open_viewer(&admin).await.expect("viewer should open");
+        let mut viewer = open_viewer(&admin).await.expect("viewer should open");
+        show(&mut viewer, &["pc-01"]).await;
+        assert_eq!(wanted_soon(&admin, ScreenMonitoringFixture::MAC, "grid").await, "grid");
         // Overflow the shared queue (128) in one synchronous burst, so this
         // stream's receiver falls behind and the queue drops messages for it.
         let pc = crate::db::pc(&admin.pool, "pc-01").await.expect("pc-01");
@@ -629,10 +806,151 @@ mod tests {
             admin.events.publish_pc_updated(pc.clone());
         }
         let heartbeat = wanted(&admin.heartbeat().await);
+        drop(viewer);
         let events_until_grid = stream.until("grid").await;
         transcript.note("heartbeat after the burst", &heartbeat);
         transcript.note("stream events read until grid", events_until_grid);
         transcript.write("lagging-stream");
         assert_eq!(heartbeat, "grid");
+    }
+
+    #[tokio::test]
+    async fn only_pcs_whose_tiles_are_on_screen_are_wanted_and_fed() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        let [pc01, pc02, _] = ScreenMonitoringFixture::MACS;
+        assert!(admin.set_enabled(true).await.status().is_success());
+
+        // An open page with nothing reported on screen wants no PC.
+        let mut viewer = open_viewer(&admin).await.expect("viewer should open");
+        let nothing_shown = [
+            wanted(&admin.heartbeat_as(pc01, true).await),
+            wanted(&admin.heartbeat_as(pc02, true).await),
+        ];
+        transcript.note("viewer open, no tile on screen: pc-01, pc-02", &nothing_shown);
+        assert_eq!(nothing_shown, ["off", "off"]);
+
+        // pc-01's tile on screen: only pc-01 is wanted, and its frames reach
+        // the viewer.
+        show(&mut viewer, &["pc-01"]).await;
+        let shown = [
+            wanted_soon(&admin, pc01, "grid").await,
+            wanted(&admin.heartbeat_as(pc02, true).await),
+        ];
+        transcript.note("pc-01 on screen: pc-01, pc-02", &shown);
+        assert_eq!(shown, ["grid", "off"]);
+        let mut capture01 = open_capture_as(&admin, pc01).await.expect("pc-01 capture");
+        assert_eq!(told(&mut capture01).await.as_deref(), Some("grid"));
+        capture01
+            .send(tungstenite::Message::Binary(b"one".to_vec().into()))
+            .await
+            .expect("frame should send");
+        assert_eq!(&next_frame(&mut viewer).await[..], b"\x05pc-01one");
+
+        // Scrolled: pc-01 out of view, pc-02 in. pc-01's capture is told off
+        // and closed; pc-02 goes live.
+        show(&mut viewer, &["pc-02"]).await;
+        let capture01_told = told(&mut capture01).await;
+        let scrolled = [
+            wanted_soon(&admin, pc01, "off").await,
+            wanted_soon(&admin, pc02, "grid").await,
+        ];
+        transcript.note("scrolled to pc-02: pc-01 capture told", &capture01_told);
+        transcript.note("scrolled to pc-02: pc-01, pc-02", &scrolled);
+        assert_eq!(capture01_told.as_deref(), Some("off"));
+        assert!(closed_by_admin(&mut capture01).await);
+        assert_eq!(scrolled, ["off", "grid"]);
+        let mut capture02 = open_capture_as(&admin, pc02).await.expect("pc-02 capture");
+        assert_eq!(told(&mut capture02).await.as_deref(), Some("grid"));
+        capture02
+            .send(tungstenite::Message::Binary(b"two".to_vec().into()))
+            .await
+            .expect("frame should send");
+        assert_eq!(&next_frame(&mut viewer).await[..], b"\x05pc-02two");
+
+        // Scrolled back: pc-01 is live again.
+        show(&mut viewer, &["pc-01"]).await;
+        let back = [
+            wanted_soon(&admin, pc01, "grid").await,
+            wanted_soon(&admin, pc02, "off").await,
+        ];
+        transcript.note("scrolled back to pc-01: pc-01, pc-02", &back);
+        transcript.write("visible-tiles");
+        assert_eq!(back, ["grid", "off"]);
+    }
+
+    #[tokio::test]
+    async fn a_viewer_only_receives_frames_for_its_own_tiles_on_screen() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let [pc01, pc02, _] = ScreenMonitoringFixture::MACS;
+        assert!(admin.set_enabled(true).await.status().is_success());
+        let mut sees_01 = open_viewer(&admin).await.expect("viewer should open");
+        show(&mut sees_01, &["pc-01"]).await;
+        let mut sees_02 = open_viewer(&admin).await.expect("viewer should open");
+        show(&mut sees_02, &["pc-02"]).await;
+        assert_eq!(wanted_soon(&admin, pc01, "grid").await, "grid");
+        assert_eq!(wanted_soon(&admin, pc02, "grid").await, "grid");
+        let mut capture01 = open_capture_as(&admin, pc01).await.expect("pc-01 capture");
+        let mut capture02 = open_capture_as(&admin, pc02).await.expect("pc-02 capture");
+        assert_eq!(told(&mut capture01).await.as_deref(), Some("grid"));
+        assert_eq!(told(&mut capture02).await.as_deref(), Some("grid"));
+        for (capture, body) in [(&mut capture01, b"one"), (&mut capture02, b"two")] {
+            capture
+                .send(tungstenite::Message::Binary(body.to_vec().into()))
+                .await
+                .expect("frame should send");
+        }
+        assert_eq!(&next_frame(&mut sees_01).await[..], b"\x05pc-01one");
+        assert_eq!(&next_frame(&mut sees_02).await[..], b"\x05pc-02two");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_visibility_report_closes_the_viewer() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        assert!(admin.set_enabled(true).await.status().is_success());
+        let mut viewer = open_viewer(&admin).await.expect("viewer should open");
+        viewer
+            .send(tungstenite::Message::Text(r#"{"visible":"pc-01"}"#.into()))
+            .await
+            .expect("report should send");
+        assert!(closed_by_admin(&mut viewer).await);
+    }
+
+    #[tokio::test]
+    async fn tiles_list_every_visible_pc_and_say_why_one_has_no_picture() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        let [pc01, pc02, _] = ScreenMonitoringFixture::MACS;
+        // Off: no Screens page, so no tile list either.
+        let refused = admin.tiles().await.status().as_u16();
+        transcript.note("tiles while off", refused);
+        assert_eq!(refused, 403);
+        assert!(admin.set_enabled(true).await.status().is_success());
+        sqlx::query("UPDATE pcs SET visible = 0 WHERE id = 'pc-04'")
+            .execute(&admin.pool)
+            .await
+            .expect("pc-04 hidden");
+
+        // pc-01 reports support, pc-02 is an older Client, pc-03 never came
+        // online, pc-04 is hidden from the shop.
+        admin.heartbeat_as(pc01, true).await;
+        admin.heartbeat_as(pc02, false).await;
+        let tiles: serde_json::Value = admin.tiles().await.json().await.expect("tiles JSON");
+        transcript.note("tiles", &tiles);
+        assert_eq!(
+            tiles,
+            serde_json::json!([
+                { "pc_id": "pc-01", "name": "PC 01", "feed": "available" },
+                { "pc_id": "pc-02", "name": "PC 02", "feed": "client_needs_update" },
+                { "pc_id": "pc-03", "name": "PC 03", "feed": "offline" },
+            ])
+        );
+
+        // The older Client updates: its next heartbeat reports support.
+        admin.heartbeat_as(pc02, true).await;
+        let tiles: serde_json::Value = admin.tiles().await.json().await.expect("tiles JSON");
+        transcript.note("tiles after pc-02 reports support", &tiles);
+        transcript.write("tiles");
+        assert_eq!(tiles[1]["feed"], "available");
     }
 }

@@ -3,8 +3,9 @@
 
 //! A test Admin for Screen Monitoring (ADR-0094): the real `:3210` client API
 //! and the real `:8080` Screen Monitoring routes on two loopback ports,
-//! sharing one hub, with `pc-01` bound to [`ScreenMonitoringFixture::MAC`] and
-//! a live Owner Session. Tests act only through HTTP and WebSockets.
+//! sharing one hub, with `pc-01`, `pc-02` and `pc-03` bound to
+//! [`ScreenMonitoringFixture::MACS`] (`pc-04` stays unbound) and a live Owner
+//! Session. Tests act only through HTTP and WebSockets.
 
 use std::net::SocketAddr;
 
@@ -48,14 +49,32 @@ impl Drop for ScreenMonitoringFixture {
 
 impl ScreenMonitoringFixture {
     /// The bound MAC of `pc-01`, the PC the stand-in Client speaks for.
-    pub const MAC: &'static str = "02:00:00:00:55:01";
+    pub const MAC: &'static str = Self::MACS[0];
 
-    /// A heartbeat as `pc-01`, returning the response body.
+    /// The bound MACs of `pc-01`, `pc-02` and `pc-03`.
+    pub const MACS: [&'static str; 3] = [
+        "02:00:00:00:55:01",
+        "02:00:00:00:55:02",
+        "02:00:00:00:55:03",
+    ];
+
+    /// A heartbeat as `pc-01` from a Client that supports Screen Monitoring,
+    /// returning the response body.
     pub async fn heartbeat(&self) -> serde_json::Value {
+        self.heartbeat_as(Self::MAC, true).await
+    }
+
+    /// A heartbeat as the PC bound to `mac`. `supported: false` is an older
+    /// Client that does not report Screen Monitoring support.
+    pub async fn heartbeat_as(&self, mac: &str, supported: bool) -> serde_json::Value {
+        let mut body = serde_json::json!({ "hostname": "stand-in", "client_version": "0.0.0" });
+        if supported {
+            body["screen_monitoring_supported"] = true.into();
+        }
         let response = reqwest::Client::new()
             .post(format!("{}/api/identity/heartbeat", self.api_url))
-            .header("X-OpenPiso-Mac", Self::MAC)
-            .json(&serde_json::json!({ "hostname": "stand-in", "client_version": "0.0.0" }))
+            .header("X-OpenPiso-Mac", mac)
+            .json(&body)
             .send()
             .await
             .expect("heartbeat should complete");
@@ -78,6 +97,16 @@ impl ScreenMonitoringFixture {
             .send()
             .await
             .expect("switch request should complete")
+    }
+
+    /// `GET /web-admin/screens`, the Screens page's tile list.
+    pub async fn tiles(&self) -> reqwest::Response {
+        reqwest::Client::new()
+            .get(format!("{}/web-admin/screens", self.owner_url))
+            .header("Cookie", &self.owner_cookie)
+            .send()
+            .await
+            .expect("tiles request should complete")
     }
 
     /// The viewer socket URL, `ws://` form.
@@ -110,11 +139,17 @@ async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
 /// Start a fresh test Admin. Screen Monitoring is off, as on a fresh database.
 pub async fn spawn_screen_monitoring_fixture() -> ScreenMonitoringFixture {
     let pool = test_utils::mem_test_pool().await;
-    sqlx::query("UPDATE pcs SET mac_address = ? WHERE id = 'pc-01'")
-        .bind(ScreenMonitoringFixture::MAC)
-        .execute(&pool)
-        .await
-        .expect("pc-01 should bind");
+    for (pc_id, mac) in ["pc-01", "pc-02", "pc-03"]
+        .into_iter()
+        .zip(ScreenMonitoringFixture::MACS)
+    {
+        sqlx::query("UPDATE pcs SET mac_address = ? WHERE id = ?")
+            .bind(mac)
+            .bind(pc_id)
+            .execute(&pool)
+            .await
+            .expect("PC should bind");
+    }
     let feeds = ScreenFeeds::load(&pool).await.expect("switch should load");
     let events = EventHub::without_ui();
     let api = router_with_throttle(

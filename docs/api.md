@@ -1103,9 +1103,15 @@ Request body:
   "hostname": "DESKTOP-123",
   "client_version": "0.1.0",
   "client_time_unix_ms": 1781959200000,
-  "guard_coverage": "covered"
+  "guard_coverage": "covered",
+  "screen_monitoring_supported": true
 }
 ```
+
+`screen_monitoring_supported` says the Client can capture for
+[Screen Monitoring](#screen-monitoring). Older Clients omit it (read as
+`false`). The Admin keeps the latest value per PC in memory only, to label an
+online PC's Screens tile "Client needs update".
 
 `client_time_unix_ms` is the Client's current wall-clock reading in Unix
 milliseconds. It is sent on every Heartbeat for measurement only; older Clients
@@ -1399,8 +1405,8 @@ View-only pictures of each PC's primary display, relayed through Admin memory
 and never stored. A shop-wide switch, `GET`/`PUT /web-admin/screen-monitoring`
 (see the owner table), is off on a fresh database. While it is off, both
 sockets below are refused with `403`, and every Client is told `"off"`. While
-it is on, every PC is wanted at `"grid"` exactly while at least one viewer
-socket is open. Watching writes no Audit Log entry.
+it is on, a PC is wanted at `"grid"` exactly while at least one open viewer
+socket reports that PC's tile on screen. Watching writes no Audit Log entry.
 
 ### Capture socket: `GET /api/screen/capture` (`:3210`)
 
@@ -1422,9 +1428,25 @@ Frames are not evidence: a MAC is spoofable.
 
 A WebSocket upgrade from the Screens page. It needs a live Owner Session
 (`401` otherwise) and an `Origin` equal to the Web Admin's exact origin, port
-included (`403` otherwise). While open, it counts as an Owner watching. Each
-binary message is `[PC id length: u8][PC id][JPEG]`. Turning the switch off
-closes every viewer socket.
+included (`403` otherwise).
+
+- Page to Admin: a text message `{"visible": ["pc-01", ...]}`, the whole set
+  of PC ids whose tiles are on screen, sent whenever it changes (at most 512
+  ids; empty while the tab is hidden). A socket that has sent none wants no
+  PC. Anything else closes the socket.
+- Admin to page: one binary message per Screen Frame of a PC this socket has
+  on screen, `[PC id length: u8][PC id][JPEG]`.
+- Turning the switch off closes every viewer socket.
+
+### Tile list: `GET /web-admin/screens` (`:8080`)
+
+Owner Session; `403` while the switch is off. One tile per visible PC, in name
+order, whatever its session state:
+`[{"pc_id": "pc-01", "name": "PC 01", "feed": "available"}]`. `feed` is
+`"offline"`, `"client_needs_update"` (online, but its latest heartbeat did not
+report `screen_monitoring_supported`), or `"available"`. The page shows "No
+picture" for an available tile on screen whose newest frame is more than 4
+seconds old, and the picture again once frames return.
 
 ## Coin events
 
@@ -2089,6 +2111,7 @@ list, create, download, delete, schedule, or restore Backups.
 | `POST /web-admin/diagnostics/search`               | `search_diagnostic_log`        |                                                                                                                                        |
 | `GET /web-admin/diagnostics-mode`                   | –                              | Diagnostics Mode (ADR-0081): `{ "enabled": bool }`; the shop-wide visibility flag for the Diagnostics page, toggled from Settings → Security; defaults to off; visibility only — never a security boundary |
 | `GET /web-admin/screen-monitoring`                  | –                              | Screen Monitoring (ADR-0094): `{ "enabled": bool }`; the shop-wide switch in Settings → Security; defaults to off |
+| `GET /web-admin/screens`                            | –                              | Screens page tile list: one per visible PC with `feed` (`available`, `offline`, `client_needs_update`); `403` while the switch is off ([Screen Monitoring](#screen-monitoring)) |
 | `PUT /web-admin/screen-monitoring`                  | –                              | `{ "enabled": bool }` → `{ "enabled": bool }` (stored state); Owner Session, no PIN step-up; appends `screen_monitoring_settings_updated`; turning it off closes every viewer and capture socket ([Screen Monitoring](#screen-monitoring)) |
 | `PUT /web-admin/diagnostics-mode`                   | –                              | `{ "enabled": bool }` → `{ "enabled": bool }` (stored state); requires an authenticated Owner Session, no PIN step-up; appends `diagnostics_mode_updated` recording the new state |
 | `POST /web-admin/manual-adjustment`                | `create_manual_adjustment`     |                                                                                                                                        |

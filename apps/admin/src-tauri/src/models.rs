@@ -1147,6 +1147,11 @@ pub struct HeartbeatInput {
     /// identity, session, money, time, Points, or routing authority.
     #[serde(default)]
     pub guard_coverage: Option<GuardCoverageReport>,
+    /// The Client can capture for Screen Monitoring (ADR-0094). Older
+    /// Clients omit it; the Admin keeps the latest value per PC in memory
+    /// only, to label a tile "Client needs update".
+    #[serde(default)]
+    pub screen_monitoring_supported: bool,
 }
 
 #[derive(Debug, Serialize)]

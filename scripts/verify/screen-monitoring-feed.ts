@@ -1,11 +1,12 @@
-// Stand-in Client and viewer for Screen Monitoring (#53, #55).
+// Stand-in Client and viewer for Screen Monitoring (#53, #55, #56).
 // Usage: bun screen-monitoring-feed.ts <out dir> <mac> <cookie header> <csrf> <jpeg> [hold seconds]
 // The stand-in Client heartbeats every 250 ms, opens its capture socket on
 // :3210 only while the heartbeat says "grid", sends <jpeg> twice a second
 // while the socket says "grid", and closes it on "off". Unless hold > 0, a
 // viewer on :8080 watches, leaves, watches again, and the run turns the switch
 // off while it watches. With hold > 0 a viewer-less Client just follows the
-// heartbeat for that long (the browser is the viewer).
+// heartbeat for that long (the browser is the viewer). The viewer reports
+// pc-01's tile on screen as soon as it opens.
 import { readFileSync, writeFileSync } from "node:fs";
 
 const [outDir, mac, cookie, csrf, jpegPath, holdArg = "0"] = process.argv.slice(2);
@@ -58,7 +59,7 @@ const clientLoop = (async () => {
     const response = await fetch(`http://${api}/api/identity/heartbeat`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-OpenPiso-Mac": mac },
-      body: JSON.stringify({ hostname: "stand-in", client_version: "0.0.0" }),
+      body: JSON.stringify({ hostname: "stand-in", client_version: "0.0.0", screen_monitoring_supported: true }),
     });
     const wanted = (await response.json()).screen_capture as string;
     if (wanted !== heartbeatWanted) note(`heartbeat says: ${wanted}`);
@@ -111,7 +112,8 @@ const watch = async () => {
     received.push({ pcId, bytes: bytes.length - 1 - bytes[0], at: Date.now() });
   };
   if (!(await opened(viewer))) throw new Error("viewer refused");
-  note("viewer open");
+  viewer.send(JSON.stringify({ visible: ["pc-01"] }));
+  note("viewer open, pc-01 on screen");
   return viewer;
 };
 

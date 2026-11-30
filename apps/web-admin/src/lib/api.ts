@@ -39,6 +39,7 @@ import type {
   DetectedTelegramChat,
   DiagnosticsMode,
   ScreenMonitoring,
+  ScreenTile,
   EconomySettings,
   EconomySettingsInput,
   HostDiagnostics,
@@ -1075,6 +1076,12 @@ export function setScreenMonitoring(enabled: boolean): Promise<ScreenMonitoring>
     method: "PUT",
     body: JSON.stringify({ enabled }),
   });
+}
+
+/// `GET /web-admin/screens` — one tile per visible PC, in name order, each
+/// saying whether it can show a Screen Feed. `403` while the switch is off.
+export function getScreenTiles(): Promise<ScreenTile[]> {
+  return request<ScreenTile[]>("/web-admin/screens");
 }
 
 /// `GET /web-admin/shop-rate` — the active owner-configured paid-time exchange.

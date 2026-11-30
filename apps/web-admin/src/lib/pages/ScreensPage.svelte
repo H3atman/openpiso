@@ -1,19 +1,66 @@
 <script lang="ts">
-  // Screen Monitoring (ADR-0094), thin slice: one socket carries every PC's
-  // Screen Frames as `[id length: u8][PC id][JPEG]`; each PC's newest frame is
-  // shown as an image. Watching lasts while this page is mounted.
+  // Screen Monitoring (ADR-0094): one tile per visible PC, in a grid that
+  // never rearranges. One socket carries the Screen Frames of every tile on
+  // screen as `[id length: u8][PC id][JPEG]`; the page reports its tiles on
+  // screen up the same socket, and the Admin captures only those PCs. A
+  // hidden tab reports none. Watching lasts while this page is mounted.
   import { onMount } from "svelte";
+  import { getScreenTiles } from "$lib/api";
+  import { screenTileReason } from "$lib/format";
+  import type { ScreenTile } from "$lib/types";
 
-  let frames = $state<Record<string, string>>({});
-  let status = $state("Connecting…");
+  /** How often the tile list (online, Client support) is refreshed. */
+  const TILES_REFRESH_MS = 5000;
+
+  let tiles = $state<ScreenTile[]>([]);
+  let loadError = $state("");
+  let ended = $state(false);
+  let frames = $state<Record<string, { url: string; at: number }>>({});
+  let onScreenSince = $state<Record<string, number>>({});
+  let now = $state(Date.now());
+
+  let socket: WebSocket | undefined;
+  let observer: IntersectionObserver | undefined;
+
+  function report() {
+    if (socket?.readyState !== WebSocket.OPEN) return;
+    const visible = document.hidden ? [] : Object.keys(onScreenSince);
+    socket.send(JSON.stringify({ visible }));
+  }
+
+  /** Watch whether a tile is on screen; its PC id is in `data-pc`. */
+  function observe(node: HTMLElement) {
+    observer?.observe(node);
+    return { destroy: () => observer?.unobserve(node) };
+  }
+
+  async function loadTiles() {
+    try {
+      tiles = await getScreenTiles();
+      loadError = "";
+    } catch (error) {
+      loadError = error instanceof Error ? error.message : String(error);
+    }
+  }
 
   onMount(() => {
+    observer = new IntersectionObserver((entries) => {
+      const next = { ...onScreenSince };
+      for (const entry of entries) {
+        const pcId = (entry.target as HTMLElement).dataset.pc ?? "";
+        if (entry.isIntersecting) next[pcId] ??= Date.now();
+        else delete next[pcId];
+      }
+      onScreenSince = next;
+      report();
+    });
+
     const scheme = location.protocol === "https:" ? "wss" : "ws";
-    const socket = new WebSocket(`${scheme}://${location.host}/web-admin/screens/feed`);
+    socket = new WebSocket(`${scheme}://${location.host}/web-admin/screens/feed`);
     socket.binaryType = "arraybuffer";
-    socket.onopen = () => (status = "Waiting for a Screen Frame…");
+    socket.onopen = report;
     // The Admin closes the feed when Screen Monitoring is turned off.
-    socket.onclose = () => (status = "Screen Feed ended. Reload to watch again.");
+    socket.onclose = () => (ended = true);
     socket.onmessage = (event: MessageEvent<ArrayBuffer>) => {
       const bytes = new Uint8Array(event.data);
       const idLength = bytes[0];
@@ -22,26 +69,62 @@
         new Blob([bytes.subarray(1 + idLength)], { type: "image/jpeg" }),
       );
       const previous = frames[pcId];
-      frames[pcId] = url;
-      if (previous) URL.revokeObjectURL(previous);
-      status = "";
+      frames[pcId] = { url, at: Date.now() };
+      if (previous) URL.revokeObjectURL(previous.url);
     };
+
+    void loadTiles();
+    const refresh = setInterval(loadTiles, TILES_REFRESH_MS);
+    const tick = setInterval(() => (now = Date.now()), 1000);
+    document.addEventListener("visibilitychange", report);
     return () => {
-      socket.close();
-      Object.values(frames).forEach((url) => URL.revokeObjectURL(url));
+      clearInterval(refresh);
+      clearInterval(tick);
+      document.removeEventListener("visibilitychange", report);
+      observer?.disconnect();
+      socket?.close();
+      Object.values(frames).forEach((frame) => URL.revokeObjectURL(frame.url));
     };
   });
 </script>
 
 <div class="space-y-4">
-  {#if status}
-    <p class="text-sm text-muted-foreground">{status}</p>
+  {#if ended}
+    <p class="text-sm text-muted-foreground">Screen Feed ended. Reload to watch again.</p>
   {/if}
-  <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
-    {#each Object.entries(frames) as [pcId, url] (pcId)}
-      <figure class="overflow-hidden rounded-lg border">
-        <img src={url} alt="Screen Feed of {pcId}" class="block w-full" />
-        <figcaption class="px-2 py-1 text-xs text-muted-foreground">{pcId}</figcaption>
+  {#if loadError}
+    <p class="text-sm text-destructive">Couldn't load the PCs: {loadError}</p>
+  {/if}
+  <div class="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-4">
+    {#each tiles as tile (tile.pc_id)}
+      {@const frame = frames[tile.pc_id]}
+      {@const reason = screenTileReason(
+        tile.feed,
+        frame?.at ?? null,
+        onScreenSince[tile.pc_id] ?? null,
+        now,
+      )}
+      <figure
+        class="min-w-0 overflow-hidden rounded-lg border"
+        data-pc={tile.pc_id}
+        use:observe
+      >
+        <div class="relative aspect-video bg-muted">
+          {#if reason === null && frame}
+            <img
+              src={frame.url}
+              alt="Screen Feed of {tile.name}"
+              class="absolute inset-0 h-full w-full object-contain"
+            />
+          {:else}
+            <p
+              class="absolute inset-0 flex items-center justify-center p-2 text-center text-xs text-muted-foreground"
+            >
+              {reason}
+            </p>
+          {/if}
+        </div>
+        <figcaption class="truncate px-2 py-1 text-xs">{tile.name}</figcaption>
       </figure>
     {/each}
   </div>

@@ -461,15 +461,38 @@ mod tests {
         pc.screen_capture
     }
 
+    /// Heartbeat until the Admin says `want` (the viewer's report is applied
+    /// asynchronously), for up to three seconds; returns the last answer.
+    async fn heartbeat_until(
+        admin: &ScreenMonitoringFixture,
+        shared: &SharedState,
+        want: ScreenCapture,
+    ) -> ScreenCapture {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let seen = heartbeat(admin, shared).await;
+            if seen == want || tokio::time::Instant::now() > deadline {
+                return seen;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     async fn open_viewer(admin: &ScreenMonitoringFixture) -> Socket {
         let mut request = admin.feed_url().into_client_request().expect("request");
         let headers = request.headers_mut();
         headers.insert("cookie", admin.owner_cookie.parse().expect("cookie"));
         headers.insert("origin", admin.owner_url.parse().expect("origin"));
-        tokio_tungstenite::connect_async(request)
+        let mut viewer = tokio_tungstenite::connect_async(request)
             .await
             .expect("viewer should open")
-            .0
+            .0;
+        // pc-01's tile is on screen.
+        viewer
+            .send(Message::Text(r#"{"visible":["pc-01"]}"#.into()))
+            .await
+            .expect("visibility report should send");
+        viewer
     }
 
     /// The frame count once it has held still for a second and a half.
@@ -525,7 +548,7 @@ mod tests {
 
         // Grid: a viewer opens, the next heartbeat says grid, frames flow.
         let mut viewer = open_viewer(&admin).await;
-        assert_eq!(heartbeat(&admin, &shared).await, ScreenCapture::Grid);
+        assert_eq!(heartbeat_until(&admin, &shared, ScreenCapture::Grid).await, ScreenCapture::Grid);
         let frame = next_frame(&mut viewer).await;
         let id_len = usize::from(frame[0]);
         assert_eq!(&frame[1..=id_len], b"pc-01");
@@ -541,7 +564,7 @@ mod tests {
         // still believes grid (no heartbeat since), yet the dropped socket
         // stops capture and the refused reconnect starts none.
         let _viewer = open_viewer(&admin).await;
-        assert_eq!(heartbeat(&admin, &shared).await, ScreenCapture::Grid);
+        assert_eq!(heartbeat_until(&admin, &shared, ScreenCapture::Grid).await, ScreenCapture::Grid);
         tokio::time::timeout(Duration::from_secs(5), async {
             while taken.load(Ordering::SeqCst) == after_off {
                 tokio::time::sleep(Duration::from_millis(50)).await;

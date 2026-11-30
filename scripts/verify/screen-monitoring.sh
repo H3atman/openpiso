@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Screen Monitoring (#53 thin slice, #55 switch and on-demand capture) against
-# the real Admin; run via
+# Screen Monitoring (#53 thin slice, #55 switch and on-demand capture, #56
+# Screens grid) against the real Admin; run via
 # `scripts/verify/openpiso-run.sh run -- scripts/verify/screen-monitoring.sh`.
 # Owner setup -> register pc-01 -> bind its MAC by heartbeat. On the fresh
 # database the switch is off: heartbeat and event stream say off and both
@@ -10,6 +10,13 @@
 # Client closes when the viewer leaves, and turning the switch off while
 # watched closes both sockets. Then the real Screens page in headless Chrome,
 # the audit trail of the switch, and no database table mentions screens.
+# Grid (#56): 50 visible PCs with a stand-in fleet (screen-monitoring-grid.ts):
+# pc-02 connected but silent, pc-03 an older Client, pc-04 offline, the rest
+# feeding frames. The real page shows 50 tiles; only PCs on screen are wanted
+# at grid, scrolling moves that set, each no-picture reason shows, pc-02
+# recovers when its frames resume, and at 360 px the grid is two per row with
+# no horizontal scroll. Screenshots: screens-grid-desktop, screens-reasons,
+# screens-scrolled, screens-recovered, screens-grid-phone.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -70,9 +77,10 @@ owner_mutation switch-on-again -X PUT -d '{"enabled":true}' "$owner/web-admin/sc
 bun "$here/screen-monitoring-feed.ts" "$out" "$mac" "$cookie" "$csrf" "$frame" 25 >"$out/feed-page.log" &
 feeder=$!
 sleep 1
-bun "$shot" "$jar" goto /admin/screens wait "pc-01" shot screens text screens
+bun "$shot" "$jar" goto /admin/screens wait "PC 01" until "document.querySelector('[data-pc=\"pc-01\"] img')" \
+  shot screens text screens
 wait "$feeder"
-if grep -q "pc-01" "$out/screens.txt"; then echo "ok   Screens page shows the pc-01 tile"; else
+if grep -q "PC 01" "$out/screens.txt"; then echo "ok   Screens page shows the pc-01 tile"; else
   echo "FAIL Screens page lacks the pc-01 tile" >&2; failures=$((failures + 1)); fi
 
 # The switch is audited; watching is not.
@@ -86,5 +94,73 @@ sqlite3 -readonly "$db" "SELECT name FROM sqlite_master WHERE type = 'table'" >"
 if grep -qiE 'screen|frame' "$out/tables.txt"; then
   echo "FAIL a table mentions screens or frames" >&2; failures=$((failures + 1))
 else echo "ok   no screen or frame table"; fi
+
+# --- Grid (#56): the whole shop on one page.
+fleet="$out/fleet.json"
+echo '[]' >"$fleet"
+for n in $(seq -w 1 50); do
+  pc="pc-$n"
+  case $n in
+    01) role=feed; pc_mac=$mac ;;
+    02) role=silent ;; 03) role=old ;; 04) role=offline ;; *) role=feed ;;
+  esac
+  if [[ $n != 01 ]]; then
+    pc_mac="02:00:00:00:56:$n"
+    owner_mutation "register-$pc" -d "{\"id\":\"$pc\",\"name\":\"PC $n\"}" "$owner/web-admin/pcs" >/dev/null
+    owner_mutation "bind-$pc" -X PUT -d "{\"name\":\"PC $n\",\"visible\":true,\"mac_address\":\"$pc_mac\"}" \
+      "$owner/web-admin/pcs/$pc" >/dev/null
+  fi
+  jq --arg pc "$pc" --arg mac "$pc_mac" --arg role "$role" '. + [{pc_id: $pc, mac: $mac, role: $role}]' \
+    "$fleet" >"$fleet.tmp" && mv "$fleet.tmp" "$fleet"
+done
+bun "$here/screen-monitoring-grid.ts" "$out" "$frame" "$fleet" >"$out/grid-fleet.log" 2>&1 &
+grid_fleet=$!
+
+# await_wanted <filter>: wait up to 10 s for the fleet's wanted.json to match a jq filter.
+await_wanted() {
+  for _ in $(seq 100); do
+    jq -e "$1" "$out/wanted.json" >/dev/null 2>&1 && { echo "  wanted: $1"; return 0; }
+    sleep 0.1
+  done
+  echo "  wanted.json never matched: $1 (last: $(cat "$out/wanted.json" 2>/dev/null))" >&2
+  return 1
+}
+export -f await_wanted
+export out
+tile_img() { echo "document.querySelector('[data-pc=\"$1\"] img')"; }
+no_text() { echo "!document.body.innerText.includes('$1')"; }
+grid_count='[.[] | select(. == "grid")] | length'
+if bun "$shot" "$jar" goto /admin/screens wait "PC 50" \
+  until "document.querySelectorAll('[data-pc]').length === 50" \
+  until "$(tile_img pc-01)" wait "Client needs update" wait "Offline" wait "No picture" \
+  run "await_wanted '.\"pc-01\" == \"grid\" and .\"pc-50\" == \"off\" and ($grid_count) < 50'" \
+  run "jq '$grid_count' \$out/wanted.json >\$out/grid-count-top.txt" \
+  shot screens-grid-desktop text screens-grid-desktop shot screens-reasons \
+  scroll '[data-pc="pc-50"]' until "$(tile_img pc-50)" \
+  run "await_wanted '.\"pc-50\" == \"grid\" and .\"pc-01\" == \"off\"'" shot screens-scrolled \
+  scroll '[data-pc="pc-01"]' run "await_wanted '.\"pc-01\" == \"grid\" and .\"pc-50\" == \"off\"'" \
+  until "$(tile_img pc-01)" run "touch \$out/pc-02.resume" until "$(tile_img pc-02)" until "$(no_text 'No picture')" \
+  shot screens-recovered text screens-recovered \
+  viewport 360x780 until "document.documentElement.scrollWidth <= window.innerWidth" \
+  until "(() => { const t = [...document.querySelectorAll('[data-pc]')].slice(0, 3).map((e) => e.getBoundingClientRect().top);
+    return t[0] === t[1] && t[2] > t[1]; })()" shot screens-grid-phone \
+  >"$out/grid-shot.log" 2>&1; then
+  echo "ok   real Screens page: 50 tiles, visibility-driven wanted state, reasons, recovery, phone grid"
+else
+  echo "FAIL Screens grid page run ($out/grid-shot.log)" >&2; cat "$out/grid-shot.log" >&2; failures=$((failures + 1))
+fi
+touch "$out/fleet.stop"
+wait "$grid_fleet"
+g="$out/grid-fleet.json"
+check "grid: on-screen PCs were wanted, off-screen ones not (wanted count at top < 50)" "$out/grid-count-top.txt" '. > 0 and . < 50'
+check "grid: pc-50 went live only after scrolling, pc-01 left and came back" "$g" \
+  '.["pc-50"].transitions[0] == "grid" and (.["pc-01"].transitions | index("off")) != null'
+check "grid: the older Client and the offline PC never captured" "$g" \
+  '.["pc-03"].capture_opens == 0 and .["pc-04"].capture_opens == 0 and .["pc-04"].transitions == []'
+check "grid: the silent PC sent frames only after resuming" "$g" '.["pc-02"].frames_sent > 0'
+for reason in "Client needs update" "Offline"; do
+  if grep -q "$reason" "$out/screens-grid-desktop.txt"; then echo "ok   grid shows $reason"; else
+    echo "FAIL grid lacks $reason" >&2; failures=$((failures + 1)); fi
+done
 
 (( failures == 0 )) && echo PASS || { echo "FAIL ($failures)"; exit 1; }

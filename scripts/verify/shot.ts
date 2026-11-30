@@ -7,6 +7,10 @@
 //   click <selector> real mouse click on the first element matching the CSS selector
 //   shot <name>      PNG to $OPENPISO_RUN_DIR/out/<name>.png, mouse parked off the page first
 //   text <name>      the page's visible text to $OPENPISO_RUN_DIR/out/<name>.txt
+//   viewport <WxH>   resize the page, e.g. 360x780 (narrower than 768 is a phone)
+//   scroll <selector> scroll the first element matching the selector into view
+//   until <js>       the JS expression is truthy (polled; page stays open)
+//   run <bash>       a bash command that must exit 0 (e.g. an Admin-side check)
 // The cookie jar is curl's (-c) file holding the op_owner cookie. A step that
 // times out, or fails, exits 1 naming the step.
 import { Glob } from "bun";
@@ -127,6 +131,16 @@ async function waitSettled(text: string): Promise<void> {
   throw new Error(`timed out; page text starts: ${last.slice(0, 300).replace(/\n/g, " | ")}`);
 }
 
+// Polls a JS expression until it is truthy.
+async function until(expression: string): Promise<void> {
+  const deadline = Date.now() + stepTimeoutMs;
+  while (Date.now() < deadline) {
+    if (await evaluate<unknown>(expression).catch(() => false)) return;
+    await Bun.sleep(100);
+  }
+  throw new Error("timed out; still falsy");
+}
+
 // A real mouse click at the centre of the first element matching the selector.
 async function click(selector: string): Promise<void> {
   const deadline = Date.now() + stepTimeoutMs;
@@ -162,6 +176,24 @@ async function run(step: string, arg: string): Promise<void> {
       const { data } = await send<{ data: string }>("Page.captureScreenshot", { format: "png" });
       await Bun.write(`${out}/${arg}.png`, Buffer.from(data, "base64"));
       console.log(`saved ${out}/${arg}.png`);
+      return;
+    }
+    case "viewport": {
+      const [width, height] = arg.split("x").map(Number);
+      await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 768 });
+      return;
+    }
+    case "scroll":
+      return until(`(() => {
+        const el = document.querySelector(${JSON.stringify(arg)});
+        el?.scrollIntoView({ block: "center" });
+        return Boolean(el);
+      })()`);
+    case "until":
+      return until(arg);
+    case "run": {
+      const child = Bun.spawn(["bash", "-c", arg], { stdout: "inherit", stderr: "inherit" });
+      if ((await child.exited) !== 0) throw new Error("command failed");
       return;
     }
     case "text":

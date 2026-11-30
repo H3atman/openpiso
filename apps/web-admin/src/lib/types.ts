@@ -969,6 +969,16 @@ export interface ScreenMonitoring {
   enabled: boolean;
 }
 
+/** Whether a Screens tile can show a Screen Feed, or why it cannot. */
+export type ScreenTileFeed = "available" | "offline" | "client_needs_update";
+
+/** One visible PC's tile on the Screens page (ADR-0094). */
+export interface ScreenTile {
+  pc_id: string;
+  name: string;
+  feed: ScreenTileFeed;
+}
+
 // ---------------------------------------------------------------------------
 // Host diagnostics (ADR-0082)
 // ---------------------------------------------------------------------------

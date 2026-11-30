@@ -131,6 +131,9 @@ struct HeartbeatRequest {
     tamper_kill_report_age_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tamper_kill_attempt_count: Option<i64>,
+    /// This Client captures for Screen Monitoring (ADR-0094); without it the
+    /// Screens page labels the PC "Client needs update".
+    screen_monitoring_supported: bool,
 }
 
 /// Per-boot MAC the client sends in the `X-OpenPiso-Mac` header on
@@ -311,6 +314,7 @@ async fn run_heartbeats(
                 tamper_kill_timestamp,
                 tamper_kill_report_age_ms,
                 tamper_kill_attempt_count,
+                screen_monitoring_supported: true,
             })
             .send()
             .await;
@@ -1814,6 +1818,7 @@ data: {"pc_id":"pc-01","seconds_added":2100,"coin_promo_bonus_seconds":600}
             tamper_kill_timestamp: None,
             tamper_kill_report_age_ms: None,
             tamper_kill_attempt_count: None,
+            screen_monitoring_supported: true,
         })
         .expect("heartbeat request should serialize");
 
@@ -1825,6 +1830,7 @@ data: {"pc_id":"pc-01","seconds_added":2100,"coin_promo_bonus_seconds":600}
                 "client_time_unix_ms": 1_750_000_000_000_i64,
                 // Debug builds always report not applicable (ADR-0076).
                 "guard_coverage": crate::guard_client::current_heartbeat_coverage(),
+                "screen_monitoring_supported": true,
             })
         );
     }
@@ -1839,6 +1845,7 @@ data: {"pc_id":"pc-01","seconds_added":2100,"coin_promo_bonus_seconds":600}
             tamper_kill_timestamp: Some("report-name".to_owned()),
             tamper_kill_report_age_ms: Some(0),
             tamper_kill_attempt_count: Some(2),
+            screen_monitoring_supported: true,
         })
         .expect("heartbeat request should serialize");
 

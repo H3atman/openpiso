@@ -1210,6 +1210,9 @@ async fn identity_heartbeat(
     let diagnostic_request_nonce = state
         .diagnostic_requests
         .pending(&pc.id, chrono::Utc::now());
+    state
+        .screen_feeds
+        .report_support(&pc.id, input.screen_monitoring_supported);
     let screen_capture = state.screen_feeds.wanted(&pc.id);
     Ok(Json(HeartbeatResponse {
         pc,
@@ -1359,7 +1362,7 @@ async fn identity_events(
     };
     let receiver = state.events.subscribe();
     let coin_receiver = state.events.subscribe_coins();
-    let screen_changes = state.screen_feeds.changes();
+    let screen_changes = state.screen_feeds.changes_for(resolved.id.clone());
     let mut initial_pc = state
         .events
         .stamp_shop_status(state.sessions.enrich_pc(resolved.clone()).await);
@@ -1382,24 +1385,23 @@ async fn identity_events(
             }
         }
     });
-    // A change in the wanted capture state sends a fresh snapshot. It rides a
-    // `watch`, which never drops its latest value, so a stream that lagged
-    // behind the shared queue still learns it (ADR-0094).
+    // A change in this PC's wanted capture state sends a fresh snapshot. It
+    // rides a `watch`, which never drops its latest value, so a stream that
+    // lagged behind the shared queue still learns it (ADR-0094).
     let screen_state = state.clone();
     let screen_pc_id = resolved.id.clone();
-    let screen =
-        tokio_stream::wrappers::WatchStream::from_changes(screen_changes).filter_map(move |_| {
-            let state = screen_state.clone();
-            let pc_id = screen_pc_id.clone();
-            async move {
-                let pc = db::pc(&state.pool, &pc_id).await.ok()?;
-                let mut pc = state
-                    .events
-                    .stamp_shop_status(state.sessions.enrich_pc(pc).await);
-                pc.power_state = shutdown::power_state(&pc.status, pc.remaining_seconds);
-                Some(Ok(sse_pc_event(&pc, state.screen_feeds.wanted(&pc_id))))
-            }
-        });
+    let screen = screen_changes.filter_map(move |capture| {
+        let state = screen_state.clone();
+        let pc_id = screen_pc_id.clone();
+        async move {
+            let pc = db::pc(&state.pool, &pc_id).await.ok()?;
+            let mut pc = state
+                .events
+                .stamp_shop_status(state.sessions.enrich_pc(pc).await);
+            pc.power_state = shutdown::power_state(&pc.status, pc.remaining_seconds);
+            Some(Ok(sse_pc_event(&pc, capture)))
+        }
+    });
     let coins_pc_id = resolved.id.clone();
     let coins = BroadcastStream::new(coin_receiver).filter_map(move |result| {
         let coins_pc_id = coins_pc_id.clone();
