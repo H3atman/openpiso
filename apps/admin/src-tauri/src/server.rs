@@ -1101,6 +1101,12 @@ async fn guard_state(
             ..stay_on
         }));
     };
+    db::pcs::record_client_update_failed(
+        &state.pool,
+        &pc_id,
+        input.client_update_failed_version.as_deref(),
+    )
+    .await?;
     let facts = GuardFacts {
         received_at: chrono::Utc::now(),
         client_connected: input.client_connected,

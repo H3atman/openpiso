@@ -88,24 +88,27 @@ jobs:
       - name: Build unsigned Admin and Client installers
         run: bun run build:installers
 
-      # The Client Update leg needs a Client whose version differs from the
-      # Admin's. Build one more Client at 0.0.1, then restore the versions.
-      - name: Build an older Client for the Client Update leg
+      # The Client Update legs need Clients whose version differs from the
+      # Admin's: an older one to upgrade from and a newer one to downgrade from
+      # (#69). Build each, then restore the versions.
+      - name: Build an older and a newer Client for the Client Update legs
         shell: pwsh
         run: |
-          $cargo = Get-Content Cargo.toml -Raw
-          [IO.File]::WriteAllText("Cargo.toml", ([regex]'(?m)^version = "[^"]+"').Replace($cargo, 'version = "0.0.1"', 1))
-          $conf = Get-Content apps/client/src-tauri/tauri.conf.json -Raw
-          [IO.File]::WriteAllText("apps/client/src-tauri/tauri.conf.json", ([regex]'"version": "[^"]+"').Replace($conf, '"version": "0.0.1"', 1))
-          bun --cwd apps/client tauri build --bundles nsis
-          if ($LASTEXITCODE -ne 0) { throw "older Client build failed" }
-          New-Item -ItemType Directory -Path dist/installers-older/client -Force | Out-Null
-          Copy-Item "target/release/bundle/nsis/OpenPiso Client_0.0.1_x64-setup.exe" dist/installers-older/client/
-          git checkout -- Cargo.toml Cargo.lock apps/client/src-tauri/tauri.conf.json
+          foreach ($build in @(@{ version = "0.0.1"; dir = "installers-older" }, @{ version = "99.0.0"; dir = "installers-newer" })) {
+            $cargo = Get-Content Cargo.toml -Raw
+            [IO.File]::WriteAllText("Cargo.toml", ([regex]'(?m)^version = "[^"]+"').Replace($cargo, "version = `"$($build.version)`"", 1))
+            $conf = Get-Content apps/client/src-tauri/tauri.conf.json -Raw
+            [IO.File]::WriteAllText("apps/client/src-tauri/tauri.conf.json", ([regex]'"version": "[^"]+"').Replace($conf, "`"version`": `"$($build.version)`"", 1))
+            bun --cwd apps/client tauri build --bundles nsis
+            if ($LASTEXITCODE -ne 0) { throw "Client $($build.version) build failed" }
+            New-Item -ItemType Directory -Path "dist/$($build.dir)/client" -Force | Out-Null
+            Copy-Item "target/release/bundle/nsis/OpenPiso Client_$($build.version)_x64-setup.exe" "dist/$($build.dir)/client/"
+            git checkout -- Cargo.toml Cargo.lock apps/client/src-tauri/tauri.conf.json
+          }
 
       - name: Smoke-test installers on this runner
         shell: pwsh
-        run: ./scripts/windows/installer-smoke.ps1 -InstallerDir dist/installers -OutDir smoke-out -UpdateKey $env:UPDATE_SMOKE_KEY -UpdateKeyPassword smoke-password -OlderClientDir dist/installers-older/client
+        run: ./scripts/windows/installer-smoke.ps1 -InstallerDir dist/installers -OutDir smoke-out -UpdateKey $env:UPDATE_SMOKE_KEY -UpdateKeyPassword smoke-password -OlderClientDir dist/installers-older/client -NewerClientDir dist/installers-newer/client
 
       - uses: actions/upload-artifact@v4
         if: always()

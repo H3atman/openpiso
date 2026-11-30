@@ -60,11 +60,18 @@ pub fn is_needed(named_version: &str, client_version: Option<&str>) -> bool {
 }
 
 /// Written just before the Client is stopped, so the attempt outlives the
-/// Guard the installer replaces.
+/// Guard the installer replaces. Cleared once the PC is on the named version.
 #[derive(Debug, Serialize, Deserialize)]
 struct AttemptRecord {
     named_version: String,
     unix_seconds: u64,
+    /// Attempts at `named_version` during the boot that began at
+    /// `boot_unix_seconds`. A record without them reads as one attempt from
+    /// another boot.
+    #[serde(default)]
+    attempts: u32,
+    #[serde(default)]
+    boot_unix_seconds: u64,
 }
 
 impl AttemptRecord {
@@ -76,6 +83,15 @@ impl AttemptRecord {
             .is_some_and(|age| age < window.as_secs())
     }
 }
+
+/// Attempts at one named version within one boot before the Guard stops
+/// retrying it, until the named version changes or the PC reboots. Bounds
+/// the case where the installer and the named version disagree.
+pub const MAX_ATTEMPTS_PER_BOOT: u32 = 3;
+
+/// Two boot times this close apart are the same boot: the estimate moves with
+/// clock adjustments.
+const SAME_BOOT_SLACK_SECONDS: u64 = 120;
 
 /// The staging folder, `$INSTDIR\update`: the installer, the Update Cover
 /// executable, the attempt record and the `client-up` marker live here.
@@ -99,6 +115,27 @@ fn unix_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
+}
+
+/// When this boot began, in Unix seconds, from the system uptime.
+#[cfg(windows)]
+fn boot_unix_seconds() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+    // SAFETY: GetTickCount64 takes no arguments and cannot fail.
+    let uptime_seconds = unsafe { GetTickCount64() } / 1000;
+    unix_seconds().saturating_sub(uptime_seconds)
+}
+
+#[cfg(not(windows))]
+fn boot_unix_seconds() -> u64 {
+    0
+}
+
+fn same_boot(record: &AttemptRecord) -> bool {
+    record.boot_unix_seconds.abs_diff(boot_unix_seconds()) <= SAME_BOOT_SLACK_SECONDS
 }
 
 /// The last attempt, at any version. A missing or unreadable record reads as
@@ -126,17 +163,55 @@ pub fn attempt_recorded(named_version: &str) -> bool {
     attempt_for(named_version).is_some()
 }
 
-/// Whether an attempt at `named_version` is younger than `cooldown`. A record
-/// from the future (the clock went backwards) is not recent, so it cannot
-/// block an update forever.
-pub fn attempt_cooldown_active(named_version: &str, cooldown: Duration) -> bool {
-    attempt_for(named_version).is_some_and(|record| record.younger_than(cooldown))
+/// Why no attempt at a named version may start now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// The last attempt is younger than the retry hold.
+    Cooling,
+    /// `MAX_ATTEMPTS_PER_BOOT` attempts this boot did not take.
+    GivenUp,
+}
+
+/// Whether the attempt record holds back an attempt at `named_version`. A
+/// record from the future (the clock went backwards) is not recent, so it
+/// cannot block an update forever.
+pub fn hold(named_version: &str, cooldown: Duration) -> Option<Hold> {
+    let record = attempt_for(named_version)?;
+    if same_boot(&record) && record.attempts >= MAX_ATTEMPTS_PER_BOOT {
+        return Some(Hold::GivenUp);
+    }
+    record.younger_than(cooldown).then_some(Hold::Cooling)
+}
+
+/// Forget the attempt record: the PC is on the named version, so an old
+/// attempt must never hold back a later wanted update.
+pub fn clear_attempt() {
+    if let Ok(path) = attempt_path() {
+        if path.exists() {
+            match fs::remove_file(&path) {
+                Ok(()) => info!(
+                    target: "openpiso_client_guard::update",
+                    "Client Update: the Client is on the named version; attempt record cleared"
+                ),
+                Err(error) => warn!(
+                    target: "openpiso_client_guard::update",
+                    %error,
+                    "Client Update: could not clear the attempt record"
+                ),
+            }
+        }
+    }
 }
 
 fn record_attempt(named_version: &str) -> Result<(), String> {
+    let attempts = attempt_for(named_version)
+        .filter(same_boot)
+        .map_or(1, |record| record.attempts.saturating_add(1));
     let record = AttemptRecord {
         named_version: named_version.to_owned(),
         unix_seconds: unix_seconds(),
+        attempts,
+        boot_unix_seconds: boot_unix_seconds(),
     };
     let json = serde_json::to_string(&record).map_err(|error| error.to_string())?;
     fs::write(attempt_path()?, json).map_err(|error| format!("write attempt record: {error}"))

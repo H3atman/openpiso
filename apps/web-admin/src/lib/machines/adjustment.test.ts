@@ -15,6 +15,7 @@ const pc: Pc = {
   last_seen_at: null,
   client_version: null,
   client_version_differs: false,
+  client_update_failed: false,
 };
 
 describe("reduceAdjustment", () => {
@@ -37,6 +38,7 @@ describe("reduceAdjustment", () => {
           last_seen_at: null,
           client_version: null,
           client_version_differs: false,
+          client_update_failed: false,
         },
       ],
       submitting: false,
@@ -127,6 +129,7 @@ describe("reduceAdjustment", () => {
           last_seen_at: null,
           client_version: null,
           client_version_differs: false,
+          client_update_failed: false,
         },
       ],
       submitting: false,

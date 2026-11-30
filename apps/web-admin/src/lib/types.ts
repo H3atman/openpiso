@@ -18,6 +18,9 @@ export interface Pc {
   /** The Admin's verdict that this Client differs from its own version.
    *  A mark only: the PC stays rentable (ADR-0094). */
   client_version_differs: boolean;
+  /** The Admin's verdict that this PC's last Client Update to the Admin's
+   *  version failed; only ever true while the version differs (ADR-0094). */
+  client_update_failed: boolean;
 }
 
 /** Outcome of an Owner Sign-Out. `signed_out: false` means the session had

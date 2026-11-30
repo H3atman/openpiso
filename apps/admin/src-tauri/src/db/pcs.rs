@@ -125,7 +125,7 @@ pub async fn pcs(pool: &SqlitePool) -> AppResult<Vec<Pc>> {
     let shutdown_grace = super::settings::shutdown_grace_seconds(pool).await?;
     let mut pcs: Vec<Pc> = sqlx::query_as::<_, PcRow>(
         "SELECT id, name, status, remaining_seconds, last_seen_at,
-                clock_difference_ms, client_version
+                clock_difference_ms, client_version, client_update_failed_version
          FROM pcs WHERE visible = 1 ORDER BY name",
     )
     .fetch_all(pool)
@@ -746,7 +746,7 @@ pub async fn pc(pool: &SqlitePool, pc_id: &str) -> AppResult<Pc> {
     let shutdown_grace = super::settings::shutdown_grace_seconds(pool).await?;
     let mut pc = sqlx::query_as::<_, PcRow>(
         "SELECT id, name, status, remaining_seconds, last_seen_at,
-                clock_difference_ms, client_version
+                clock_difference_ms, client_version, client_update_failed_version
          FROM pcs WHERE id = ?",
     )
     .bind(pc_id)
@@ -770,6 +770,29 @@ pub async fn pc_id_by_mac(pool: &SqlitePool, mac: &str) -> AppResult<Option<Stri
             .fetch_optional(pool)
             .await?,
     )
+}
+
+/// Store what this PC's Guard reported about its last Client Update
+/// (ADR-0094): the version it failed to reach, or `None`. Diagnostic only; the
+/// `Pc` JSON reads it solely to mark the PC for the Owner. An implausibly long
+/// value is stored as `None`. Writes only when the value changes, so the
+/// ten-second poll does not rewrite the row.
+pub async fn record_client_update_failed(
+    pool: &SqlitePool,
+    pc_id: &str,
+    failed_version: Option<&str>,
+) -> AppResult<()> {
+    let failed_version = failed_version.filter(|version| version.len() <= 64);
+    sqlx::query(
+        "UPDATE pcs SET client_update_failed_version = ?
+         WHERE id = ? AND client_update_failed_version IS NOT ?",
+    )
+    .bind(failed_version)
+    .bind(pc_id)
+    .bind(failed_version)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub async fn pc_is_visible(pool: &SqlitePool, pc_id: &str) -> AppResult<bool> {
@@ -887,7 +910,7 @@ pub async fn tick_guest_pcs(pool: &SqlitePool, active_pc_ids: &[String]) -> AppR
              OR datetime(last_seen_at) < datetime('now', ?)
            )
          RETURNING id, name, status, remaining_seconds, last_seen_at,
-                   clock_difference_ms, client_version",
+                   clock_difference_ms, client_version, client_update_failed_version",
     )
     .bind(heartbeat_stale_modifier())
     .fetch_all(&mut *transaction)
@@ -913,7 +936,7 @@ pub async fn tick_guest_pcs(pool: &SqlitePool, active_pc_ids: &[String]) -> AppR
         separated.push_unseparated(")");
     }
     query.push(
-        " RETURNING id, name, status, remaining_seconds, last_seen_at,\n                  clock_difference_ms, client_version",
+        " RETURNING id, name, status, remaining_seconds, last_seen_at,\n                  clock_difference_ms, client_version, client_update_failed_version",
     );
     let ticked = query
         .build_query_as::<PcRow>()

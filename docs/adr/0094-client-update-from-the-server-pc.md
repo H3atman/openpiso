@@ -54,6 +54,14 @@ boot.
   Whoever can write there can already replace the Guard itself.
 - **Failure:** the PC keeps its current Client, stays rentable, reports the
   failure, and tries again at the next boot or idle period. No retry loop.
+  Success is the Client itself reporting the named version, never the
+  installer's exit code (a silent install skips a Client file it cannot open
+  and still exits 0). An attempt record holds the next attempt off for 10
+  minutes; after 3 attempts at one named version in one boot the Guard stops
+  until the named version changes or the PC reboots. Reaching the named
+  version clears the record. The Client sends its version to the Guard as its
+  own pipe message, so a Guard from before Client Update still learns the
+  endpoint.
 - **Always on, shop-wide:** no setting, no staging, no per-PC trigger; all idle
   PCs update together. The PC list shows each PC's Client version and marks
   mismatches and failed updates.

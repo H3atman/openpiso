@@ -330,10 +330,14 @@ pub fn report_endpoint(server_url: &str, mac: Option<&str>) {
     if reported.as_ref() == Some(&(url.clone(), mac.clone())) {
         return;
     }
+    // The version first, as its own message: a Guard from before Client
+    // Update ignores it and still learns the endpoint (ADR-0094).
+    send_message(GuardMessage::ClientVersion(
+        env!("CARGO_PKG_VERSION").to_owned(),
+    ));
     send_message(GuardMessage::AdminEndpoint {
         url: url.clone(),
         mac: mac.clone(),
-        client_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
     });
     *reported = Some((url, mac));
 }

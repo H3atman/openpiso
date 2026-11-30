@@ -103,7 +103,7 @@ pub use voucher_batches::{
 };
 pub use vouchers::{create_voucher, redeem_voucher, void_voucher, vouchers};
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 65;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 66;
 
 pub async fn connect(database_path: &Path, backup_directory: &Path) -> AppResult<SqlitePool> {
     let options = SqliteConnectOptions::new()
@@ -375,6 +375,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         65,
         include_str!("../../migrations/0065_pc_client_version.sql"),
     ),
+    (
+        66,
+        include_str!("../../migrations/0066_pc_client_update_failed.sql"),
+    ),
 ];
 
 pub(crate) async fn run_migrations(pool: &SqlitePool, backup_directory: &Path) -> AppResult<()> {
@@ -619,7 +623,7 @@ pub async fn dashboard(pool: &SqlitePool) -> AppResult<DashboardSnapshot> {
 
     let mut pcs: Vec<Pc> = sqlx::query_as::<_, PcRow>(
         "SELECT id, name, status, remaining_seconds, last_seen_at,
-                clock_difference_ms, client_version
+                clock_difference_ms, client_version, client_update_failed_version
          FROM pcs ORDER BY name",
     )
     .fetch_all(pool)
