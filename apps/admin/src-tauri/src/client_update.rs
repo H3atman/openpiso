@@ -4,9 +4,10 @@
 //! from the Admin and verifies it itself, so serving them needs no trust in
 //! this process. The payload is two files in one directory.
 //!
-//! Tracer: the directory is `OPENPISO_CLIENT_PAYLOAD_DIR`, or `client-update`
-//! next to the Admin executable. Bundling it into the Admin installer replaces
-//! this lookup.
+//! The directory is `client-update` next to the Admin executable, where the
+//! release Admin installer places it (`tauri.client-update.conf.json`, staged
+//! by `scripts/stage-client-payload.ts`). `OPENPISO_CLIENT_PAYLOAD_DIR`
+//! replaces it for tests.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
