@@ -29,6 +29,9 @@ pub struct GuardShared {
     /// The Client's own version as it reported it with its endpoint. `None`
     /// until a Client reports one; an older Client never does.
     client_version: Mutex<Option<String>>,
+    /// The named version the last Client Update failed to reach, reported on
+    /// every poll until the Client reaches the version it is named.
+    client_update_failed_version: Mutex<Option<String>>,
     /// Cached poll target, learned from the Client over the pipe.
     endpoint: Mutex<GuardEndpoint>,
 }
@@ -41,6 +44,7 @@ impl GuardShared {
             relaunch_attempts: AtomicI64::new(0),
             endpoint_reported: AtomicBool::new(false),
             client_version: Mutex::new(None),
+            client_update_failed_version: Mutex::new(None),
             endpoint: Mutex::new(endpoint),
         }
     }
@@ -70,6 +74,17 @@ impl GuardShared {
             client_connected: self.client_connected.load(Ordering::Relaxed),
             disarmed: self.disarmed.load(Ordering::Relaxed),
             relaunch_attempts: self.relaunch_attempts.load(Ordering::Relaxed),
+            client_update_failed_version: self
+                .client_update_failed_version
+                .lock()
+                .ok()
+                .and_then(|failed| failed.clone()),
+        }
+    }
+
+    pub fn set_client_update_failed(&self, named_version: Option<&str>) {
+        if let Ok(mut failed) = self.client_update_failed_version.lock() {
+            *failed = named_version.map(str::to_owned);
         }
     }
 

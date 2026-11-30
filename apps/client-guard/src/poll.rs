@@ -27,11 +27,15 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 8 * 1024;
 
 /// The facts the Guard reports about itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuardReport {
     pub client_connected: bool,
     pub disarmed: bool,
     pub relaunch_attempts: i64,
+    /// The named version the last Client Update failed to bring the Client
+    /// to (ADR-0094). Absent otherwise, so the body keeps its older shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_update_failed_version: Option<String>,
 }
 
 /// The desired state the Admin answers with.
@@ -261,6 +265,7 @@ mod tests {
             client_connected: false,
             disarmed: false,
             relaunch_attempts: 2,
+            client_update_failed_version: None,
         }
     }
 

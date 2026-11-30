@@ -376,8 +376,10 @@ fn spawn_poll_thread(shared: Arc<GuardShared>) {
     // No Client Update is attempted before this instant. In memory only, so a
     // Guard restart or reboot clears it.
     let mut update_retry_at: Option<Instant> = None;
-    // The stale-Client error is logged once per Guard process, not every poll.
+    // The stale-Client error and the give-up are logged once per Guard
+    // process, not every poll.
     let mut stale_client_logged = false;
+    let mut given_up_logged = false;
     let spawned = std::thread::Builder::new()
         .name("openpiso-guard-poll".to_owned())
         .spawn(move || loop {
@@ -397,15 +399,33 @@ fn spawn_poll_thread(shared: Arc<GuardShared>) {
             // before a Client reported its endpoint to this Guard is ignored:
             // the cached endpoint may be another PC's.
             // The Guard also waits out the last attempt's cooldown from disk,
-            // because the installer replaces the Guard that made it.
+            // because the installer replaces the Guard that made it, and stops
+            // after MAX_ATTEMPTS_PER_BOOT attempts at one version this boot.
+            // Success is the Client reporting the named version, never the
+            // installer's exit code: reaching it clears the record.
             let client_version = shared.client_version();
+            if let Some(version) = state
+                .client_version
+                .as_deref()
+                .filter(|version| !client_update::is_needed(version, client_version.as_deref()))
+                .filter(|_| shared.endpoint_reported())
+            {
+                if client_update::attempt_recorded(version) {
+                    client_update::clear_attempt();
+                }
+                shared.set_client_update_failed(None);
+            }
             if let Some(version) = state
                 .client_version
                 .as_deref()
                 .filter(|version| client_update::is_needed(version, client_version.as_deref()))
                 .filter(|_| shared.endpoint_reported())
                 .inspect(|version| {
-                    if !stale_client_logged && client_update::attempt_recorded(version) {
+                    if !client_update::attempt_recorded(version) {
+                        return;
+                    }
+                    shared.set_client_update_failed(Some(version));
+                    if !stale_client_logged {
                         stale_client_logged = true;
                         error!(
                             target: "openpiso_client_guard::update",
@@ -417,8 +437,21 @@ fn spawn_poll_thread(shared: Arc<GuardShared>) {
                     }
                 })
                 .filter(|_| update_retry_at.is_none_or(|at| Instant::now() >= at))
-                .filter(|version| {
-                    !client_update::attempt_cooldown_active(version, UPDATE_RETRY_COOLDOWN)
+                .filter(|version| match client_update::hold(version, UPDATE_RETRY_COOLDOWN) {
+                    None => true,
+                    Some(client_update::Hold::Cooling) => false,
+                    Some(client_update::Hold::GivenUp) => {
+                        if !given_up_logged {
+                            given_up_logged = true;
+                            warn!(
+                                target: "openpiso_client_guard::update",
+                                named_version = %version,
+                                attempts = client_update::MAX_ATTEMPTS_PER_BOOT,
+                                "Client Update: giving up on this version until it changes or the PC reboots"
+                            );
+                        }
+                        false
+                    }
                 })
             {
                 if let Some((url, _mac)) = shared.poll_target() {
@@ -435,6 +468,7 @@ fn spawn_poll_thread(shared: Arc<GuardShared>) {
                         Ok(client_update::Outcome::StoodDown) => {}
                         Err(error) => {
                             update_retry_at = Some(Instant::now() + UPDATE_RETRY_COOLDOWN);
+                            shared.set_client_update_failed(Some(version));
                             error!(
                                 target: "openpiso_client_guard::update",
                                 %error,
