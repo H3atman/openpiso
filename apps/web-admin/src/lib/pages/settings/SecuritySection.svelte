@@ -8,6 +8,7 @@
   import SettingsField from "../../components/settings/SettingsField.svelte";
   import ToggleRow from "../../components/settings/ToggleRow.svelte";
   import { reportActionFailure, reportActionSuccess } from "../../notifications";
+  import { optimisticToggle } from "../../optimisticToggle.svelte";
 
   // Shop-wide Diagnostics Mode (ADR-0081): the visibility flag for the
   // Diagnostics page. Server-stored, so one flip means every device; the
@@ -34,48 +35,21 @@
 
   // Shop-wide Screen Monitoring (ADR-0094): off by default, audited; turning
   // it off ends every Screen Feed at once.
-  let pendingScreens = $state<boolean | null>(null);
-  let screensBusy = $state(false);
-  const screensEnabled = $derived(pendingScreens ?? screenMonitoring);
+  const screens = optimisticToggle({
+    label: "Screen Monitoring",
+    current: () => screenMonitoring,
+    save: async (enabled) => (await api.setScreenMonitoring(enabled)).enabled,
+    publish: (enabled) => onScreenMonitoringChange(enabled),
+  });
 
-  async function toggleScreenMonitoring(value: boolean) {
-    if (screensBusy || screensEnabled === null) return;
-    pendingScreens = value;
-    screensBusy = true;
-    try {
-      onScreenMonitoringChange((await api.setScreenMonitoring(value)).enabled);
-      reportActionSuccess("save", "Screen Monitoring");
-    } catch (caught) {
-      reportActionFailure("save", "Screen Monitoring", caught);
-    } finally {
-      pendingScreens = null;
-      screensBusy = false;
-    }
-  }
-
-  // Shown only while a write is in flight, so the switch reflects the
-  // decision at once and falls back to the shared value either way.
-  let pendingDiagnostics = $state<boolean | null>(null);
-  let diagnosticsBusy = $state(false);
-  const diagnosticsEnabled = $derived(pendingDiagnostics ?? diagnosticsMode);
-
-  async function toggleDiagnosticsMode(value: boolean) {
-    if (diagnosticsBusy || diagnosticsEnabled === null) return;
-    pendingDiagnostics = value;
-    diagnosticsBusy = true;
-    try {
-      const stored = (await api.setDiagnosticsMode(value)).enabled;
-      // Publish the server's answer to the browser's one value immediately;
-      // other browsers converge on their next poll.
-      onChange(stored);
-      reportActionSuccess("save", "Diagnostics Mode");
-    } catch (caught) {
-      reportActionFailure("save", "Diagnostics Mode", caught);
-    } finally {
-      pendingDiagnostics = null;
-      diagnosticsBusy = false;
-    }
-  }
+  // The server's answer goes to the browser's one value immediately; other
+  // browsers converge on their next poll.
+  const diagnostics = optimisticToggle({
+    label: "Diagnostics Mode",
+    current: () => diagnosticsMode,
+    save: async (enabled) => (await api.setDiagnosticsMode(enabled)).enabled,
+    publish: (enabled) => onChange(enabled),
+  });
 
   // Owner PIN (write-only: the current value is never read back, ADR-0027)
   let newPin = $state("");
@@ -134,11 +108,11 @@
     title="Diagnostics Mode"
     description="Visibility only: evidence is captured whether it is on or off, and every change is recorded in the Audit Log."
   >
-    {#if diagnosticsEnabled !== null}
+    {#if diagnostics.value !== null}
       <ToggleRow
         id="diagnostics-mode"
         label="Show the Diagnostics page"
-        status={diagnosticsEnabled ? "On" : "Off"}
+        status={diagnostics.value ? "On" : "Off"}
       >
         {#snippet description()}
           Reveals the top-level <strong class="font-medium text-foreground">Diagnostics</strong> page — the
@@ -148,9 +122,9 @@
         <Switch
           id="diagnostics-mode"
           aria-describedby="diagnostics-mode-description"
-          checked={diagnosticsEnabled}
-          onCheckedChange={(value) => toggleDiagnosticsMode(value === true)}
-          disabled={diagnosticsBusy}
+          checked={diagnostics.value}
+          onCheckedChange={(value) => diagnostics.set(value === true)}
+          disabled={diagnostics.busy}
         />
       </ToggleRow>
     {:else if diagnosticsModeError}
@@ -170,11 +144,11 @@
     title="Screen Monitoring"
     description="View-only pictures of what each PC shows, captured only while you have the Screens page open. Nothing is stored. Changes are recorded in the Audit Log; watching is not."
   >
-    {#if screensEnabled !== null}
+    {#if screens.value !== null}
       <ToggleRow
         id="screen-monitoring"
         label="Allow the Screens page"
-        status={screensEnabled ? "On" : "Off"}
+        status={screens.value ? "On" : "Off"}
       >
         {#snippet description()}
           PCs show no indicator while watched, so consider posting a notice in the shop.
@@ -182,9 +156,9 @@
         <Switch
           id="screen-monitoring"
           aria-describedby="screen-monitoring-description"
-          checked={screensEnabled}
-          onCheckedChange={(value) => toggleScreenMonitoring(value === true)}
-          disabled={screensBusy}
+          checked={screens.value}
+          onCheckedChange={(value) => screens.set(value === true)}
+          disabled={screens.busy}
         />
       </ToggleRow>
     {:else}

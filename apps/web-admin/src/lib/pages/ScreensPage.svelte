@@ -11,7 +11,7 @@
   import ArrowLeftIcon from "@lucide/svelte/icons/arrow-left";
   import { onMount } from "svelte";
   import { Button } from "$lib/components/ui/button";
-  import { getScreenTiles } from "$lib/api";
+  import { getScreenTiles, openScreenFeed, type ScreenFeed } from "$lib/api";
   import { screenTileReason } from "$lib/format";
   import type { ScreenTile } from "$lib/types";
 
@@ -28,15 +28,14 @@
   let enlarged = $state<{ pcId: string; since: number } | null>(null);
   let enlargedTile = $derived(tiles.find((tile) => tile.pc_id === enlarged?.pcId));
 
-  let socket: WebSocket | undefined;
+  let feed: ScreenFeed | undefined;
   let observer: IntersectionObserver | undefined;
 
   function report() {
-    if (socket?.readyState !== WebSocket.OPEN) return;
     // The grid is hidden behind the enlarged view, so no tile is on screen.
     const visible = document.hidden || enlarged ? [] : Object.keys(onScreenSince);
     const pcId = document.hidden ? null : (enlarged?.pcId ?? null);
-    socket.send(JSON.stringify({ visible, enlarged: pcId }));
+    feed?.report(visible, pcId);
   }
 
   function enlarge(pcId: string | null) {
@@ -75,30 +74,18 @@
       report();
     });
 
-    const scheme = location.protocol === "https:" ? "wss" : "ws";
-    socket = new WebSocket(`${scheme}://${location.host}/web-admin/screens/feed`);
-    socket.binaryType = "arraybuffer";
-    socket.onopen = report;
-    // The Admin closes the feed when Screen Monitoring is turned off.
-    socket.onclose = () => (ended = true);
-    // Newest frame wins: the Admin sends a PC's next frame only once this one
-    // is acknowledged, so acknowledge it after it is decoded and shown.
-    socket.onmessage = async (event: MessageEvent<ArrayBuffer>) => {
-      const bytes = new Uint8Array(event.data);
-      const idLength = bytes[0];
-      const pcId = new TextDecoder().decode(bytes.subarray(1, 1 + idLength));
-      const url = URL.createObjectURL(
-        new Blob([bytes.subarray(1 + idLength)], { type: "image/jpeg" }),
-      );
-      const image = new Image();
-      image.src = url;
-      // A frame that fails to decode is still acknowledged, so the next comes.
-      await image.decode().catch(() => undefined);
-      const previous = frames[pcId];
-      frames[pcId] = { url, at: Date.now() };
-      if (previous) URL.revokeObjectURL(previous.url);
-      if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ ack: pcId }));
-    };
+    // A frame that fails to decode never arrives here, so the last good
+    // picture stays and ages into "No picture" if no good one follows.
+    feed = openScreenFeed({
+      onOpen: report,
+      onFrame: (pcId, url) => {
+        const previous = frames[pcId];
+        frames[pcId] = { url, at: Date.now() };
+        if (previous) URL.revokeObjectURL(previous.url);
+      },
+      // The Admin closes the feed when Screen Monitoring is turned off.
+      onEnd: () => (ended = true),
+    });
 
     void loadTiles();
     const refresh = setInterval(loadTiles, TILES_REFRESH_MS);
@@ -109,7 +96,7 @@
       clearInterval(tick);
       document.removeEventListener("visibilitychange", report);
       observer?.disconnect();
-      socket?.close();
+      feed?.close();
       Object.values(frames).forEach((frame) => URL.revokeObjectURL(frame.url));
     };
   });
