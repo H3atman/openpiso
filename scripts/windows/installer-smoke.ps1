@@ -16,8 +16,10 @@
 # -OlderClientDir, whose Guard was compiled with the public half of -UpdateKey
 # (OPENPISO_UPDATE_PUBKEY). After the Pending PC check, the current Client
 # installer from -InstallerDir is signed with -UpdateKey and offered by the
-# running Admin; the leg then watches the Guard replace itself and the Client,
-# and keeps a timeline and the Guard's log lines in -OutDir as evidence.
+# running Admin. First a forced abort: with the Guard's image held open the
+# installer must abort, and the Guard must stay up and bring the Client back.
+# Then the real update: the leg watches the Guard replace itself and the
+# Client, and keeps a timeline and the Guard's log lines in -OutDir as evidence.
 
 param(
     [Parameter(Mandatory = $true)]
@@ -40,6 +42,7 @@ $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 $updateLeg = [bool]($UpdateKey -and $OlderClientDir)
 $payloadRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
 $payloadDir = Join-Path $payloadRoot "openpiso-client-payload"
+$signedDir = Join-Path $payloadRoot "openpiso-client-signed"
 
 $checks = New-Object System.Collections.ArrayList
 $failed = $false
@@ -88,6 +91,20 @@ function Find-Installer([string]$SubDir) {
 function Get-GuardLogLines {
     @(Get-ChildItem -Path $guardLogDir -Filter "client-guard.*.log" -File -ErrorAction SilentlyContinue |
         Sort-Object Name | ForEach-Object { Get-Content -Path $_.FullName })
+}
+
+# The Admin offers the Client Update while both payload files exist.
+function Publish-Payload {
+    New-Item -ItemType Directory -Path $payloadDir -Force | Out-Null
+    Copy-Item -Path (Join-Path $signedDir "client-setup.exe*") -Destination $payloadDir -Force
+}
+
+function Withdraw-Payload {
+    Remove-Item -Path (Join-Path $payloadDir "client-setup.exe*") -Force -ErrorAction SilentlyContinue
+}
+
+function Get-GuardProcessId {
+    (Get-CimInstance Win32_Service -Filter "Name='$guardService'").ProcessId
 }
 
 try {
@@ -195,10 +212,56 @@ try {
         Add-Check "update_client_running_before" $updateEvidence.client_running_before "openpiso-client is running"
 
         # The Admin serves the current Client, signed with the throwaway key.
-        $payloadInstaller = Join-Path $payloadDir "client-setup.exe"
-        Copy-Item -Path $clientInstaller.FullName -Destination $payloadInstaller -Force
-        & bun --cwd (Join-Path $repoRoot "apps/client") tauri signer sign -f (Resolve-Path $UpdateKey) -p $UpdateKeyPassword $payloadInstaller
-        Add-Check "update_payload_signed" ($LASTEXITCODE -eq 0 -and (Test-Path "$payloadInstaller.sig")) "$payloadInstaller.sig"
+        New-Item -ItemType Directory -Path $signedDir -Force | Out-Null
+        $signedInstaller = Join-Path $signedDir "client-setup.exe"
+        Copy-Item -Path $clientInstaller.FullName -Destination $signedInstaller -Force
+        & bun --cwd (Join-Path $repoRoot "apps/client") tauri signer sign -f (Resolve-Path $UpdateKey) -p $UpdateKeyPassword $signedInstaller
+        Add-Check "update_payload_signed" ($LASTEXITCODE -eq 0 -and (Test-Path "$signedInstaller.sig")) "$signedInstaller.sig"
+
+        # 8a. Forced abort. Holding the Guard's image open without delete
+        # sharing stops the installer from moving it aside, so the installer
+        # aborts after the Guard has already stopped the Client. The Guard must
+        # report the failure, never stop, keep its binary, relaunch the Client
+        # and let the cover close.
+        $guardPidBefore = Get-GuardProcessId
+        $guardImageLock = [IO.File]::Open($guardExe, "Open", "Read", "Read")
+        try {
+            Publish-Payload
+            $abortFailure = Wait-Until {
+                Get-GuardLogLines | Select-Object -Skip $logBefore |
+                    Where-Object { $_ -match "Client Update failed" -and $_ -match "installer exited" } | Select-Object -First 1
+            } 240 2
+            Withdraw-Payload
+        } finally {
+            $guardImageLock.Close()
+        }
+        $abortClient = Wait-Until { Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue } 60 1
+        $abortCoverClosed = Wait-Until { -not (Get-Process -Name "openpiso-update-cover" -ErrorAction SilentlyContinue) } 150 1
+        New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+        Get-GuardLogLines | Select-Object -Skip $logBefore | Where-Object { $_ -match "Client Update|Client Guard starting|Tamper Kill" } |
+            Set-Content -Path (Join-Path $OutDir "client-update-abort-guard-log.txt") -Encoding UTF8
+        $updateEvidence.abort_failure = "$abortFailure"
+        Add-Check "update_abort_reported" ($null -ne $abortFailure) "Guard logged the installer's failure: $abortFailure"
+        Add-Check "update_abort_guard_never_stopped" ((Get-GuardProcessId) -eq $guardPidBefore -and "$((Get-Service -Name $guardService).Status)" -eq "Running") "$guardService still Running as pid $guardPidBefore"
+        Add-Check "update_abort_guard_unchanged" ((Get-FileHash -Path $guardExe -Algorithm SHA256).Hash -eq $guardHashBefore) "client-guard.exe hash unchanged"
+        Add-Check "update_abort_client_relaunched" ($null -ne $abortClient) "openpiso-client running again within 60 s"
+        Add-Check "update_abort_cover_closed" ($null -ne $abortCoverClosed) "openpiso-update-cover gone within 150 s"
+
+        # The Guard holds a failed version back for a while, on disk and in
+        # memory; clear both so the real update can follow at once. A running
+        # Client does not reconnect to a restarted Guard, so end it while the
+        # Guard is stopped (no Tamper Kill) and let the new Guard relaunch it.
+        Stop-Service -Name $guardService
+        Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue | Stop-Process -Force
+        Remove-Item -Path "$env:ProgramData\OpenPiso\update\attempt.json" -Force -ErrorAction SilentlyContinue
+        $logBefore = @(Get-GuardLogLines).Count
+        Start-Service -Name $guardService
+        $relaunched = Wait-Until { Get-GuardLogLines | Select-Object -Skip $logBefore | Where-Object { $_ -match "Client reported its Admin endpoint" } } 90 2
+        Add-Check "update_guard_reset" ($null -ne $relaunched) "Guard restarted and the relaunched Client reported its endpoint"
+        $logBefore = @(Get-GuardLogLines).Count
+
+        # 8b. The real update.
+        Publish-Payload
         $triggeredAt = Get-Date
 
         # Sample until the Guard binary has changed, the Guard and Client are
