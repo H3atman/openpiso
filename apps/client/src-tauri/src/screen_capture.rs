@@ -64,6 +64,38 @@ pub(crate) fn follow(shared: &SharedState, wanted: ScreenCapture) {
         .send_if_modified(|current| std::mem::replace(current, wanted) != wanted);
 }
 
+/// Why a capture step failed. Logged; the session retries on its own.
+#[derive(Debug)]
+pub(crate) enum CaptureError {
+    /// The capture socket could not be requested or opened.
+    Socket(tokio_tungstenite::tungstenite::Error),
+    /// The identity MAC does not fit an HTTP header.
+    InvalidMac,
+    /// A frame wider or taller than JPEG allows (65535 px).
+    FrameTooLarge,
+    Encode(jpeg_encoder::EncodingError),
+    #[cfg(windows)]
+    Windows(windows::core::Error),
+    /// Direct3D returned success without the object it was asked for.
+    #[cfg(windows)]
+    Missing(&'static str),
+}
+
+impl std::fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Socket(error) => write!(f, "capture socket: {error}"),
+            Self::InvalidMac => f.write_str("invalid MAC header"),
+            Self::FrameTooLarge => f.write_str("frame too large to encode"),
+            Self::Encode(error) => write!(f, "JPEG encode: {error}"),
+            #[cfg(windows)]
+            Self::Windows(error) => f.write_str(&error.message()),
+            #[cfg(windows)]
+            Self::Missing(what) => write!(f, "no {what}"),
+        }
+    }
+}
+
 /// One captured desktop image: tightly packed BGRA, `width * height * 4` bytes.
 pub(crate) struct Frame {
     pub width: u32,
@@ -75,7 +107,7 @@ pub(crate) struct Frame {
 /// picture of the primary display. Desktop Duplication on Windows; a fake in
 /// tests.
 pub(crate) trait FrameSource {
-    fn next_frame(&mut self) -> Result<&Frame, String>;
+    fn next_frame(&mut self) -> Result<&Frame, CaptureError>;
 }
 
 /// Run the capture session for the Client's lifetime.
@@ -97,7 +129,7 @@ pub(crate) async fn run(shared: Arc<SharedState>, boot_mac: IdentityMac) {
 async fn run_with<S, F>(shared: Arc<SharedState>, boot_mac: IdentityMac, open_source: F)
 where
     S: FrameSource + 'static,
-    F: Fn() -> Result<S, String> + Clone + Send + 'static,
+    F: Fn() -> Result<S, CaptureError> + Clone + Send + 'static,
 {
     let mut wanted = shared.screen_capture.subscribe();
     loop {
@@ -126,7 +158,7 @@ where
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn connect(server_url: &str, mac: &IdentityMac) -> Result<Socket, String> {
+async fn connect(server_url: &str, mac: &IdentityMac) -> Result<Socket, CaptureError> {
     let base = server_url.trim_end_matches('/');
     let ws_base = base
         .strip_prefix("http://")
@@ -134,14 +166,14 @@ async fn connect(server_url: &str, mac: &IdentityMac) -> Result<Socket, String> 
         .unwrap_or_else(|| base.to_owned());
     let mut request = format!("{ws_base}/api/screen/capture")
         .into_client_request()
-        .map_err(|error| error.to_string())?;
+        .map_err(CaptureError::Socket)?;
     if let Some(mac) = mac {
-        let value = mac.parse().map_err(|_| "invalid MAC header".to_owned())?;
+        let value = mac.parse().map_err(|_| CaptureError::InvalidMac)?;
         request.headers_mut().insert("x-openpiso-mac", value);
     }
     let (socket, _) = tokio_tungstenite::connect_async(request)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(CaptureError::Socket)?;
     Ok(socket)
 }
 
@@ -153,7 +185,7 @@ async fn capture_while_connected<S, F>(
     open_source: F,
 ) where
     S: FrameSource + 'static,
-    F: Fn() -> Result<S, String> + Send + 'static,
+    F: Fn() -> Result<S, CaptureError> + Send + 'static,
 {
     let tier = Arc::new(Mutex::new(ScreenCapture::Off));
     let stop = Arc::new(AtomicBool::new(false));
@@ -204,7 +236,7 @@ fn capture_loop<S, F>(
     frames: &tokio::sync::mpsc::Sender<Vec<u8>>,
 ) where
     S: FrameSource,
-    F: Fn() -> Result<S, String>,
+    F: Fn() -> Result<S, CaptureError>,
 {
     let mut source: Option<S> = None;
     while !stop.load(Ordering::Relaxed) {
@@ -242,7 +274,7 @@ fn capture_loop<S, F>(
 /// Shrink by averaging each output pixel's source box to at most
 /// `max_width` wide (never enlarging), keeping the aspect ratio, and encode
 /// as JPEG.
-fn encode(frame: &Frame, max_width: u32) -> Result<Vec<u8>, String> {
+fn encode(frame: &Frame, max_width: u32) -> Result<Vec<u8>, CaptureError> {
     let (source_width, source_height) = (frame.width as usize, frame.height as usize);
     let width = source_width.min(max_width as usize);
     let height = source_height * width / source_width.max(1);
@@ -295,14 +327,14 @@ fn jpeg(
     width: u32,
     height: u32,
     color: jpeg_encoder::ColorType,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, CaptureError> {
     let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) else {
-        return Err("frame too large to encode".to_owned());
+        return Err(CaptureError::FrameTooLarge);
     };
     let mut jpeg = Vec::new();
     jpeg_encoder::Encoder::new(&mut jpeg, JPEG_QUALITY)
         .encode(pixels, width, height, color)
-        .map_err(|error| error.to_string())?;
+        .map_err(CaptureError::Encode)?;
     Ok(jpeg)
 }
 
@@ -330,7 +362,7 @@ mod desktop_duplication {
         },
     };
 
-    use super::{Frame, FrameSource};
+    use super::{CaptureError, Frame, FrameSource};
 
     pub(crate) struct DesktopDuplication {
         device: ID3D11Device,
@@ -340,12 +372,8 @@ mod desktop_duplication {
         frame: Frame,
     }
 
-    fn message(error: windows::core::Error) -> String {
-        error.message()
-    }
-
     impl DesktopDuplication {
-        pub(crate) fn open() -> Result<Self, String> {
+        pub(crate) fn open() -> Result<Self, CaptureError> {
             let mut device = None;
             let mut context = None;
             // SAFETY: plain Direct3D 11 / DXGI calls with out-pointers to
@@ -362,20 +390,23 @@ mod desktop_duplication {
                     None,
                     Some(&mut context),
                 )
-                .map_err(message)?;
-                let device: ID3D11Device = device.ok_or("no Direct3D device")?;
-                let context = context.ok_or("no Direct3D context")?;
+                .map_err(CaptureError::Windows)?;
+                let device: ID3D11Device =
+                    device.ok_or(CaptureError::Missing("Direct3D device"))?;
+                let context = context.ok_or(CaptureError::Missing("Direct3D context"))?;
                 let adapter = device
                     .cast::<IDXGIDevice>()
-                    .map_err(message)?
+                    .map_err(CaptureError::Windows)?
                     .GetAdapter()
-                    .map_err(message)?;
+                    .map_err(CaptureError::Windows)?;
                 let output = adapter
                     .EnumOutputs(0)
-                    .map_err(message)?
+                    .map_err(CaptureError::Windows)?
                     .cast::<IDXGIOutput1>()
-                    .map_err(message)?;
-                let duplication = output.DuplicateOutput(&device).map_err(message)?;
+                    .map_err(CaptureError::Windows)?;
+                let duplication = output
+                    .DuplicateOutput(&device)
+                    .map_err(CaptureError::Windows)?;
                 Ok(Self {
                     device,
                     context,
@@ -392,9 +423,11 @@ mod desktop_duplication {
 
         /// Copy the acquired desktop texture into `self.frame` through a
         /// CPU-readable staging texture.
-        unsafe fn copy(&mut self, resource: &IDXGIResource) -> Result<(), String> {
+        unsafe fn copy(&mut self, resource: &IDXGIResource) -> Result<(), CaptureError> {
             unsafe {
-                let texture = resource.cast::<ID3D11Texture2D>().map_err(message)?;
+                let texture = resource
+                    .cast::<ID3D11Texture2D>()
+                    .map_err(CaptureError::Windows)?;
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 texture.GetDesc(&mut desc);
                 let (width, height) = (desc.Width, desc.Height);
@@ -412,8 +445,8 @@ mod desktop_duplication {
                         let mut created = None;
                         self.device
                             .CreateTexture2D(&desc, None, Some(&mut created))
-                            .map_err(message)?;
-                        let created = created.ok_or("no staging texture")?;
+                            .map_err(CaptureError::Windows)?;
+                        let created = created.ok_or(CaptureError::Missing("staging texture"))?;
                         self.staging = Some((created.clone(), width, height));
                         created
                     }
@@ -422,7 +455,7 @@ mod desktop_duplication {
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
                     .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    .map_err(message)?;
+                    .map_err(CaptureError::Windows)?;
                 let row_bytes = width as usize * 4;
                 self.frame.bgra.clear();
                 self.frame.bgra.reserve(row_bytes * height as usize);
@@ -441,7 +474,7 @@ mod desktop_duplication {
     }
 
     impl FrameSource for DesktopDuplication {
-        fn next_frame(&mut self) -> Result<&Frame, String> {
+        fn next_frame(&mut self) -> Result<&Frame, CaptureError> {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
             let have_frame = !self.frame.bgra.is_empty();
@@ -456,7 +489,7 @@ mod desktop_duplication {
                     Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT && have_frame => {
                         return Ok(&self.frame)
                     }
-                    Err(error) => return Err(message(error)),
+                    Err(error) => return Err(CaptureError::Windows(error)),
                     Ok(()) => {}
                 }
                 // A pointer-only update leaves the desktop image unchanged.
@@ -496,7 +529,7 @@ mod tests {
     }
 
     impl FrameSource for FakeSource {
-        fn next_frame(&mut self) -> Result<&Frame, String> {
+        fn next_frame(&mut self) -> Result<&Frame, CaptureError> {
             self.taken.fetch_add(1, Ordering::SeqCst);
             Ok(&self.frame)
         }

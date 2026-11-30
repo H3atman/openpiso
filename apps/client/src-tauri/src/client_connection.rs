@@ -314,7 +314,8 @@ async fn run_heartbeats(
                 tamper_kill_timestamp,
                 tamper_kill_report_age_ms,
                 tamper_kill_attempt_count,
-                screen_monitoring_supported: true,
+                // Only Windows has a frame source; elsewhere capture is a no-op.
+                screen_monitoring_supported: cfg!(windows),
             })
             .send()
             .await;
