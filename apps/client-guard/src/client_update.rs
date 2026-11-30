@@ -11,7 +11,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +19,7 @@ use minisign_verify::{PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
-use crate::{endpoint, poll, relauncher, update_cover};
+use crate::{poll, relauncher, update_cover};
 
 /// The release public key, compiled in by `build.rs`. Still wrapped in the
 /// base64 envelope Tauri uses for key files. There is no runtime override.
@@ -66,8 +66,22 @@ struct AttemptRecord {
     unix_seconds: u64,
 }
 
-fn attempt_path() -> std::path::PathBuf {
-    endpoint::state_dir().join("update").join("attempt.json")
+/// The staging folder, `$INSTDIR\update`: the installer, the Update Cover
+/// executable, the attempt record and the `client-up` marker live here.
+///
+/// It inherits the install directory's ACL, which under Program Files lets
+/// only SYSTEM, administrators and TrustedInstaller write. So a standard user
+/// can neither pre-plant the folder or a file in it nor touch what the Guard
+/// stages, and the installer the Guard runs is the bytes it verified. Anyone
+/// who can write here can already replace the Guard's own executable, so the
+/// folder adds no new way to run code as SYSTEM. The NSIS installer writes only
+/// its own files, so it leaves this folder alone while running from it.
+pub fn staging_dir() -> Result<PathBuf, String> {
+    Ok(relauncher::install_dir()?.join("update"))
+}
+
+fn attempt_path() -> Result<PathBuf, String> {
+    Ok(staging_dir()?.join("attempt.json"))
 }
 
 fn unix_seconds() -> u64 {
@@ -79,7 +93,7 @@ fn unix_seconds() -> u64 {
 /// The last attempt at `named_version`. A missing or unreadable record, or one
 /// for another version, reads as no record.
 fn attempt_for(named_version: &str) -> Option<AttemptRecord> {
-    let raw = fs::read_to_string(attempt_path()).ok()?;
+    let raw = fs::read_to_string(attempt_path().ok()?).ok()?;
     let record: AttemptRecord = serde_json::from_str(&raw).ok()?;
     (record.named_version == named_version).then_some(record)
 }
@@ -106,7 +120,7 @@ fn record_attempt(named_version: &str) -> Result<(), String> {
         unix_seconds: unix_seconds(),
     };
     let json = serde_json::to_string(&record).map_err(|error| error.to_string())?;
-    fs::write(attempt_path(), json).map_err(|error| format!("write attempt record: {error}"))
+    fs::write(attempt_path()?, json).map_err(|error| format!("write attempt record: {error}"))
 }
 
 /// Run one Client Update against the Admin at `admin_url`. `Ok` means the
@@ -134,20 +148,20 @@ pub fn apply(admin_url: &str, named_version: &str) -> Result<(), String> {
     verify(&installer, &signature)?;
     info!(target: "openpiso_client_guard::update", "Client Update: signature verified");
 
-    let dir = endpoint::state_dir().join("update");
+    let dir = staging_dir()?;
     fs::create_dir_all(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
     let installer_path = dir.join("openpiso-client-update-setup.exe");
     fs::write(&installer_path, &installer)
         .map_err(|error| format!("write {}: {error}", installer_path.display()))?;
 
-    // The cover runs from a copy outside the install directory so the
-    // installer can replace the Guard's own image underneath it.
+    // The cover runs from a copy of the Guard's image, not the image itself,
+    // so the installer can replace the Guard underneath it.
     let cover_path = dir.join("openpiso-update-cover.exe");
     let own_path = std::env::current_exe().map_err(|error| error.to_string())?;
     fs::copy(&own_path, &cover_path)
         .map_err(|error| format!("copy cover to {}: {error}", cover_path.display()))?;
     // Only a Client that connects after this point can end the cover.
-    let _ = fs::remove_file(update_cover::client_up_marker());
+    let _ = fs::remove_file(dir.join(update_cover::CLIENT_UP_MARKER));
     relauncher::launch_in_user_session(
         &cover_path,
         &format!("\"{}\" --update-cover", cover_path.display()),

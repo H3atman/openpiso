@@ -6,19 +6,16 @@
 //! installer can replace the Guard while the cover stays up. It shares nothing
 //! with the service: no logging, no pipe, no Admin contact.
 //!
-//! "The new Client is up" is the marker file the Guard writes whenever a
-//! verified Client connects to its pipe ([`client_up_marker`]). The old Guard
-//! deletes it before starting the cover, so it can only mean the new Client.
-//! The cover closes shortly after seeing it, or after [`HARD_LIMIT`].
-
-use std::path::PathBuf;
+//! "The new Client is up" is the marker file the Guard writes in the staging
+//! folder whenever a verified Client connects to its pipe
+//! ([`CLIENT_UP_MARKER`]). The old Guard deletes it before starting the cover,
+//! so it can only mean the new Client, and only SYSTEM and administrators can
+//! write there (`client_update::staging_dir`). The cover runs from that folder
+//! and looks for the marker beside its own executable. It closes shortly after
+//! seeing it, or after `HARD_LIMIT`.
 
 /// Written by the Guard when a verified Client connects; read by the cover.
-pub fn client_up_marker() -> PathBuf {
-    crate::endpoint::state_dir()
-        .join("update")
-        .join("client-up")
-}
+pub const CLIENT_UP_MARKER: &str = "client-up";
 
 #[cfg(not(windows))]
 pub fn run() {}
@@ -31,10 +28,11 @@ pub fn run() {
 #[cfg(windows)]
 mod win {
     use std::ffi::c_void;
+    use std::path::PathBuf;
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
 
-    use super::client_up_marker;
+    use super::CLIENT_UP_MARKER;
 
     /// The cover never outlives a failed update by more than this.
     const HARD_LIMIT: Duration = Duration::from_secs(120);
@@ -220,6 +218,8 @@ mod win {
     }
 
     static STARTED: OnceLock<Instant> = OnceLock::new();
+    /// The marker beside this executable, which runs from the staging folder.
+    static MARKER: OnceLock<Option<PathBuf>> = OnceLock::new();
     /// First moment the marker was seen; the close is scheduled from it.
     static CLIENT_UP_AT: OnceLock<Instant> = OnceLock::new();
 
@@ -229,6 +229,11 @@ mod win {
 
     pub fn run() {
         let _ = STARTED.set(Instant::now());
+        let _ = MARKER.set(
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| Some(exe.parent()?.join(CLIENT_UP_MARKER))),
+        );
         let class_name = wide("OpenPisoUpdateCover");
         let (x, y, width, height) = unsafe {
             (
@@ -331,7 +336,11 @@ mod win {
             unsafe { DestroyWindow(hwnd) };
             return;
         }
-        if client_up_marker().is_file() {
+        if MARKER
+            .get()
+            .and_then(Option::as_ref)
+            .is_some_and(|marker| marker.is_file())
+        {
             let up_at = *CLIENT_UP_AT.get_or_init(Instant::now);
             if up_at.elapsed() >= LOCK_PAINT_GRACE {
                 unsafe { DestroyWindow(hwnd) };
