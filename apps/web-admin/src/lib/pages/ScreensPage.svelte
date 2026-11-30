@@ -3,7 +3,8 @@
   // never rearranges. One socket carries the Screen Frames of every tile on
   // screen as `[id length: u8][PC id][JPEG]`; the page reports its tiles on
   // screen up the same socket, and the Admin captures only those PCs. A
-  // hidden tab reports none. Watching lasts while this page is mounted.
+  // hidden tab reports none, which ends watching until it is shown again.
+  // Watching lasts while this page is mounted.
   import { onMount } from "svelte";
   import { getScreenTiles } from "$lib/api";
   import { screenTileReason } from "$lib/format";
@@ -61,16 +62,23 @@
     socket.onopen = report;
     // The Admin closes the feed when Screen Monitoring is turned off.
     socket.onclose = () => (ended = true);
-    socket.onmessage = (event: MessageEvent<ArrayBuffer>) => {
+    // Newest frame wins: the Admin sends a PC's next frame only once this one
+    // is acknowledged, so acknowledge it after it is decoded and shown.
+    socket.onmessage = async (event: MessageEvent<ArrayBuffer>) => {
       const bytes = new Uint8Array(event.data);
       const idLength = bytes[0];
       const pcId = new TextDecoder().decode(bytes.subarray(1, 1 + idLength));
       const url = URL.createObjectURL(
         new Blob([bytes.subarray(1 + idLength)], { type: "image/jpeg" }),
       );
+      const image = new Image();
+      image.src = url;
+      // A frame that fails to decode is still acknowledged, so the next comes.
+      await image.decode().catch(() => undefined);
       const previous = frames[pcId];
       frames[pcId] = { url, at: Date.now() };
       if (previous) URL.revokeObjectURL(previous.url);
+      if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ ack: pcId }));
     };
 
     void loadTiles();

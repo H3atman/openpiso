@@ -11,6 +11,9 @@
 //   scroll <selector> scroll the first element matching the selector into view
 //   until <js>       the JS expression is truthy (polled; page stays open)
 //   run <bash>       a bash command that must exit 0 (e.g. an Admin-side check)
+//   preload <js>     run <js> in every page before its own scripts (put it before goto)
+//   window <state>   minimized or normal; minimizing really hides the page (visibilitychange)
+//   json <name>      window.__evidence as JSON to $OPENPISO_RUN_DIR/out/<name>.json
 // The cookie jar is curl's (-c) file holding the op_owner cookie. A step that
 // times out, or fails, exits 1 naming the step.
 import { Glob } from "bun";
@@ -196,6 +199,18 @@ async function run(step: string, arg: string): Promise<void> {
       if ((await child.exited) !== 0) throw new Error("command failed");
       return;
     }
+    case "preload":
+      await send("Page.addScriptToEvaluateOnNewDocument", { source: arg });
+      return;
+    case "window": {
+      const { windowId } = await send<{ windowId: number }>("Browser.getWindowForTarget");
+      await send("Browser.setWindowBounds", { windowId, bounds: { windowState: arg } });
+      return;
+    }
+    case "json":
+      await Bun.write(`${out}/${arg}.json`, JSON.stringify(await evaluate<unknown>("window.__evidence"), null, 2));
+      console.log(`saved ${out}/${arg}.json`);
+      return;
     case "text":
       await Bun.write(`${out}/${arg}.txt`, await evaluate<string>(textExpression));
       console.log(`saved ${out}/${arg}.txt`);

@@ -17,6 +17,11 @@
 # recovers when its frames resume, and at 360 px the grid is two per row with
 # no horizontal scroll. Screenshots: screens-grid-desktop, screens-reasons,
 # screens-scrolled, screens-recovered, screens-grid-phone.
+# Slow page (#58): the real Screens page made deliberately slow (200 ms busy
+# per frame) against pc-01 feeding at 10 fps. Acknowledgement keeps the frame
+# age when shown flat and well under a second instead of a growing backlog.
+# Minimizing the window hides the tab: pc-01 goes off and no frames arrive;
+# restoring it resumes watching.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -162,5 +167,67 @@ for reason in "Client needs update" "Offline"; do
   if grep -q "$reason" "$out/screens-grid-desktop.txt"; then echo "ok   grid shows $reason"; else
     echo "FAIL grid lacks $reason" >&2; failures=$((failures + 1)); fi
 done
+
+# --- Slow page (#58): newest frame wins, by acknowledgement.
+slow="$out/slow"
+mkdir -p "$slow"
+echo "[{\"pc_id\":\"pc-01\",\"mac\":\"$mac\",\"role\":\"feed\"}]" >"$slow/fleet.json"
+bun "$here/screen-monitoring-grid.ts" "$slow" "$frame" "$slow/fleet.json" 100 >"$slow/fleet.log" 2>&1 &
+slow_fleet=$!
+# Wraps the page's socket: 200 ms busy per frame, and window.__evidence keeps
+# each frame's age (stand-in send time to the page's acknowledgement) and the
+# frames that arrive while hidden (after a 1 s grace) or after being shown.
+slow_js='(() => {
+  const evidence = (window.__evidence = { ages: [], hiddenAt: 0, framesWhileHidden: 0, framesAfterShown: 0 });
+  const decoder = new TextDecoder();
+  const sentAt = {};
+  const nativeSend = WebSocket.prototype.send;
+  WebSocket.prototype.send = function (data) {
+    if (typeof data === "string" && data.startsWith("{\"ack\"")) {
+      const at = sentAt[JSON.parse(data).ack];
+      if (at) evidence.ages.push(Date.now() - at);
+    }
+    return nativeSend.call(this, data);
+  };
+  document.addEventListener("visibilitychange", () => { if (document.hidden) evidence.hiddenAt = Date.now(); });
+  const onmessage = Object.getOwnPropertyDescriptor(WebSocket.prototype, "onmessage");
+  Object.defineProperty(WebSocket.prototype, "onmessage", {
+    get() { return onmessage.get.call(this); },
+    set(handler) {
+      onmessage.set.call(this, (event) => {
+        const bytes = new Uint8Array(event.data);
+        sentAt[decoder.decode(bytes.subarray(1, 1 + bytes[0]))] = Number(decoder.decode(bytes.subarray(bytes.length - 13)));
+        if (document.hidden) { if (Date.now() - evidence.hiddenAt > 1000) evidence.framesWhileHidden += 1; }
+        else if (evidence.hiddenAt) evidence.framesAfterShown += 1;
+        const start = performance.now();
+        while (performance.now() - start < 200);
+        return handler.call(this, event);
+      });
+    },
+  });
+})();'
+slow_wanted() { echo "out=\$out/slow await_wanted '.\"pc-01\" == \"$1\"'"; }
+if bun "$shot" "$jar" preload "$slow_js" goto /admin/screens until "$(tile_img pc-01)" \
+  until "window.__evidence.ages.length >= 40" json slow-page shot screens-slow-page \
+  window minimized run "$(slow_wanted off)" run "sleep 2" \
+  window normal run "$(slow_wanted grid)" until "window.__evidence.framesAfterShown >= 5" json slow-page-end \
+  >"$slow/shot.log" 2>&1; then
+  echo "ok   real Screens page, deliberately slow: watched, hidden, shown again"
+else
+  echo "FAIL slow Screens page run ($slow/shot.log)" >&2; cat "$slow/shot.log" >&2; failures=$((failures + 1))
+fi
+touch "$slow/fleet.stop"
+wait "$slow_fleet"
+jq '{shown: (.ages | length), median_ms: (.ages | sort | .[length / 2 | floor]),
+  first_10_median_ms: (.ages[5:15] | sort | .[5]), last_10_median_ms: (.ages[-10:] | sort | .[5]),
+  max_ms: (.ages | max)}' "$out/slow-page.json" >"$out/slow-page-ages.json" || true
+cat "$out/slow-page-ages.json"
+check "slow page: frame age when shown stays under 500 ms (median)" "$out/slow-page-ages.json" '.median_ms < 500'
+check "slow page: frame age does not grow over the run" "$out/slow-page-ages.json" \
+  '.last_10_median_ms < .first_10_median_ms + 150'
+check "hidden tab: no frames after a 1 s grace; shown again: frames resume" "$out/slow-page-end.json" \
+  '.framesWhileHidden == 0 and .framesAfterShown >= 5'
+check "hidden tab: pc-01 went off and came back to grid" "$slow/grid-fleet.json" \
+  '.["pc-01"].transitions == ["grid", "off", "grid"]'
 
 (( failures == 0 )) && echo PASS || { echo "FAIL ($failures)"; exit 1; }

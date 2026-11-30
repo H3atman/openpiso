@@ -548,7 +548,10 @@ mod tests {
 
         // Grid: a viewer opens, the next heartbeat says grid, frames flow.
         let mut viewer = open_viewer(&admin).await;
-        assert_eq!(heartbeat_until(&admin, &shared, ScreenCapture::Grid).await, ScreenCapture::Grid);
+        assert_eq!(
+            heartbeat_until(&admin, &shared, ScreenCapture::Grid).await,
+            ScreenCapture::Grid
+        );
         let frame = next_frame(&mut viewer).await;
         let id_len = usize::from(frame[0]);
         assert_eq!(&frame[1..=id_len], b"pc-01");
@@ -564,7 +567,10 @@ mod tests {
         // still believes grid (no heartbeat since), yet the dropped socket
         // stops capture and the refused reconnect starts none.
         let _viewer = open_viewer(&admin).await;
-        assert_eq!(heartbeat_until(&admin, &shared, ScreenCapture::Grid).await, ScreenCapture::Grid);
+        assert_eq!(
+            heartbeat_until(&admin, &shared, ScreenCapture::Grid).await,
+            ScreenCapture::Grid
+        );
         tokio::time::timeout(Duration::from_secs(5), async {
             while taken.load(Ordering::SeqCst) == after_off {
                 tokio::time::sleep(Duration::from_millis(50)).await;

@@ -214,7 +214,9 @@ impl FromRef<OwnerServerState> for SqlitePool {
 /// buries real denials. An unauthenticated read reveals nothing (the 401 is
 /// returned before any handler runs), so there is nothing to audit.
 pub struct OwnerSession {
-    token: String,
+    /// The cookie token; Screen Monitoring re-checks it while its socket is
+    /// open.
+    pub(crate) token: String,
 }
 
 /// Why an Owner Session check refused a request.

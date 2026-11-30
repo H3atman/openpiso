@@ -6,7 +6,7 @@
 // viewer on :8080 watches, leaves, watches again, and the run turns the switch
 // off while it watches. With hold > 0 a viewer-less Client just follows the
 // heartbeat for that long (the browser is the viewer). The viewer reports
-// pc-01's tile on screen as soon as it opens.
+// pc-01's tile on screen as soon as it opens and acknowledges each frame.
 import { readFileSync, writeFileSync } from "node:fs";
 
 const [outDir, mac, cookie, csrf, jpegPath, holdArg = "0"] = process.argv.slice(2);
@@ -110,6 +110,7 @@ const watch = async () => {
     const bytes = new Uint8Array(event.data as ArrayBuffer);
     const pcId = new TextDecoder().decode(bytes.subarray(1, 1 + bytes[0]));
     received.push({ pcId, bytes: bytes.length - 1 - bytes[0], at: Date.now() });
+    viewer.send(JSON.stringify({ ack: pcId }));
   };
   if (!(await opened(viewer))) throw new Error("viewer refused");
   viewer.send(JSON.stringify({ visible: ["pc-01"] }));

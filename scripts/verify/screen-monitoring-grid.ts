@@ -1,10 +1,12 @@
 // A shop of stand-in Clients for the Screens grid (#56).
-// Usage: bun screen-monitoring-grid.ts <out dir> <jpeg> <fleet json>
+// Usage: bun screen-monitoring-grid.ts <out dir> <jpeg> <fleet json> [frame ms]
 // <fleet json> is `[{ "pc_id", "mac", "role" }]`. Every PC but an `offline`
 // one heartbeats every 500 ms; `old` omits screen_monitoring_supported, as a
 // Client from before Screen Monitoring. A `feed` PC opens its capture socket
-// while its heartbeat says "grid" and sends <jpeg> twice a second while the
-// socket says "grid"; a `silent` PC does the same but sends no frames until
+// while its heartbeat says "grid" and sends <jpeg> every [frame ms] (500)
+// while the socket says "grid", each with its send time in epoch ms as 13
+// ASCII digits after the JPEG's end (decoders ignore trailing bytes, the slow
+// page reads it). A `silent` PC does the same but sends no frames until
 // <out dir>/<pc_id>.resume exists. After each round the current wanted state
 // of every PC goes to <out dir>/wanted.json. Runs until <out dir>/fleet.stop
 // exists, then writes <out dir>/grid-fleet.json.
@@ -13,7 +15,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 type Role = "feed" | "silent" | "old" | "offline";
 type Pc = { pc_id: string; mac: string; role: Role };
 
-const [outDir, jpegPath, fleetPath] = process.argv.slice(2);
+const [outDir, jpegPath, fleetPath, frameMs = "500"] = process.argv.slice(2);
 const jpeg = readFileSync(jpegPath);
 const fleet = JSON.parse(readFileSync(fleetPath, "utf8")) as Pc[];
 const api = "127.0.0.1:3210";
@@ -42,9 +44,9 @@ function openCapture(pc: Pc, stand: Stand) {
     if (String(event.data) !== "grid") return socket.close();
     feeding = setInterval(() => {
       if (pc.role === "silent" && !existsSync(`${outDir}/${pc.pc_id}.resume`)) return;
-      socket.send(jpeg);
+      socket.send(Buffer.concat([jpeg, Buffer.from(String(Date.now()))]));
       stand.framesSent += 1;
-    }, 500);
+    }, Number(frameMs));
   };
   socket.onclose = () => {
     clearInterval(feeding);

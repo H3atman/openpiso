@@ -19,6 +19,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use axum::{
@@ -49,9 +50,13 @@ use crate::{
 /// message and frame limit, because the library default is 64 MiB.
 const MAX_FRAME_BYTES: usize = 512 * 1024;
 
-/// Frames buffered per viewer before the oldest are dropped: about a second
-/// of 50 PCs at 2 fps. The acknowledgement flow (#58) replaces this.
+/// Frames buffered per viewer between relay turns: about a second of 50 PCs
+/// at 2 fps. A viewer that lags past it loses the oldest; each PC's next
+/// frame takes their place.
 const FRAME_RING: usize = 128;
+
+/// How often an open viewer socket re-checks its Owner Session.
+const SESSION_RECHECK: Duration = Duration::from_secs(1);
 
 /// Most tiles one visibility report may name.
 const MAX_VISIBLE_TILES: usize = 512;
@@ -155,7 +160,10 @@ impl ScreenFeeds {
 
     /// Record what `pc_id`'s heartbeat said about Screen Monitoring support.
     pub fn report_support(&self, pc_id: &str, supported: bool) {
-        let mut set = self.supported.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut set = self
+            .supported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if supported {
             set.insert(pc_id.to_owned());
         } else {
@@ -393,7 +401,7 @@ async fn list_tiles(
 
 async fn viewer_socket(
     State(state): State<OwnerState>,
-    _session: OwnerSession,
+    session: OwnerSession,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -409,70 +417,150 @@ async fn viewer_socket(
     if !state.feeds.enabled() {
         return switched_off();
     }
-    ws.on_upgrade(move |socket| relay_viewer(socket, state.feeds))
+    ws.on_upgrade(move |socket| {
+        relay_viewer(socket, state.feeds, state.owner_tokens, session.token)
+    })
 }
 
-/// The page's report of its tiles on screen: the whole set, every time it
-/// changes.
+/// What the page sends up the viewer socket.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ViewerMessage {
+    /// Its tiles on screen: the whole set, every time it changes.
+    Visible(VisibilityReport),
+    /// It has shown the last frame of this PC.
+    Ack(Acknowledgement),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VisibilityReport {
     visible: HashSet<String>,
 }
 
-/// Forward each Screen Frame of a PC whose tile this viewer has on screen as
-/// `[id length: u8][PC id][JPEG]`, until the viewer leaves, sends a report
-/// that is not a [`VisibilityReport`], or the switch goes off.
-async fn relay_viewer(mut socket: WebSocket, feeds: ScreenFeeds) {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Acknowledgement {
+    ack: String,
+}
+
+/// Newest frame wins, by acknowledgement: at most one unacknowledged frame
+/// per PC is out to the page. Frames arriving meanwhile replace each other,
+/// and the newest goes out when the page acknowledges the one before.
+#[derive(Default)]
+struct Outbox {
+    unacknowledged: HashSet<String>,
+    newest: HashMap<String, Bytes>,
+}
+
+impl Outbox {
+    /// The frame to send now, if `pc_id` has none out.
+    fn offer(&mut self, pc_id: String, jpeg: Bytes) -> Option<(String, Bytes)> {
+        if self.unacknowledged.contains(&pc_id) {
+            self.newest.insert(pc_id, jpeg);
+            return None;
+        }
+        self.unacknowledged.insert(pc_id.clone());
+        Some((pc_id, jpeg))
+    }
+
+    /// The held frame to send now that `pc_id`'s last one was shown.
+    fn acknowledge(&mut self, pc_id: &str) -> Option<(String, Bytes)> {
+        self.unacknowledged.remove(pc_id);
+        let jpeg = self.newest.remove(pc_id)?;
+        self.offer(pc_id.to_owned(), jpeg)
+    }
+
+    /// Forget PCs no longer on screen.
+    fn keep_only(&mut self, visible: &HashSet<String>) {
+        self.unacknowledged.retain(|pc_id| visible.contains(pc_id));
+        self.newest.retain(|pc_id, _| visible.contains(pc_id));
+    }
+}
+
+/// `[id length: u8][PC id][JPEG]`, or `None` for an id too long to tag.
+fn tagged(pc_id: &str, jpeg: &[u8]) -> Option<Message> {
+    let id = pc_id.as_bytes();
+    let id_len = u8::try_from(id.len()).ok()?;
+    let mut message = Vec::with_capacity(1 + id.len() + jpeg.len());
+    message.push(id_len);
+    message.extend_from_slice(id);
+    message.extend_from_slice(jpeg);
+    Some(Message::Binary(message.into()))
+}
+
+/// Forward the Screen Frames of the PCs whose tiles this viewer has on
+/// screen, newest first by acknowledgement ([`Outbox`]), until the viewer
+/// leaves, sends something that is not a [`ViewerMessage`], the switch goes
+/// off, or its Owner Session ends. Sends are awaited, so nothing queues
+/// behind a slow page. Nothing the page sends counts as human input.
+async fn relay_viewer(
+    mut socket: WebSocket,
+    feeds: ScreenFeeds,
+    owner_tokens: OwnerTokens,
+    owner_token: String,
+) {
     let mut frames = feeds.frames.subscribe();
     let mut changes = feeds.wanted.subscribe();
     let id = feeds.update(|watching| {
         watching.next_viewer += 1;
-        watching.viewers.insert(watching.next_viewer, HashSet::new());
+        watching
+            .viewers
+            .insert(watching.next_viewer, HashSet::new());
         watching.next_viewer
     });
     let _guard = ViewerGuard(feeds.clone(), id);
     let mut visible = HashSet::new();
+    let mut outbox = Outbox::default();
+    let mut session_check = tokio::time::interval(SESSION_RECHECK);
     loop {
         if !changes.borrow_and_update().enabled {
             let _ = socket.send(Message::Close(None)).await;
             return;
         }
-        tokio::select! {
-            changed = changes.changed() => if changed.is_err() { return },
-            frame = frames.recv() => match frame {
-                Ok((pc_id, jpeg)) => {
-                    if !visible.contains(&pc_id) { continue }
-                    let id = pc_id.as_bytes();
-                    let Ok(id_len) = u8::try_from(id.len()) else { continue };
-                    let mut message = Vec::with_capacity(1 + id.len() + jpeg.len());
-                    message.push(id_len);
-                    message.extend_from_slice(id);
-                    message.extend_from_slice(&jpeg);
-                    if socket.send(Message::Binary(message.into())).await.is_err() {
-                        return;
-                    }
+        let send = tokio::select! {
+            changed = changes.changed() => if changed.is_err() { return } else { None },
+            _ = session_check.tick() => {
+                // Expiry is otherwise judged only when a request arrives.
+                if owner_tokens.csrf_for(&owner_token).await.is_none() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                None
+            }
+            frame = frames.recv() => match frame {
+                Ok((pc_id, jpeg)) if visible.contains(&pc_id) => outbox.offer(pc_id, jpeg),
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => None,
                 Err(broadcast::error::RecvError::Closed) => return,
             },
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(text))) => {
-                    let report = serde_json::from_str::<VisibilityReport>(text.as_str())
-                        .ok()
-                        .filter(|report| report.visible.len() <= MAX_VISIBLE_TILES);
-                    let Some(report) = report else {
-                        let _ = socket.send(Message::Close(None)).await;
-                        return;
-                    };
-                    visible = report.visible;
-                    feeds.update(|watching| {
-                        watching.viewers.insert(id, visible.clone());
-                    });
+                    match serde_json::from_str::<ViewerMessage>(text.as_str()) {
+                        Ok(ViewerMessage::Visible(report))
+                            if report.visible.len() <= MAX_VISIBLE_TILES =>
+                        {
+                            visible = report.visible;
+                            outbox.keep_only(&visible);
+                            feeds.update(|watching| {
+                                watching.viewers.insert(id, visible.clone());
+                            });
+                            None
+                        }
+                        Ok(ViewerMessage::Ack(Acknowledgement { ack })) => outbox.acknowledge(&ack),
+                        _ => {
+                            let _ = socket.send(Message::Close(None)).await;
+                            return;
+                        }
+                    }
                 }
-                Some(Ok(_)) => {}
+                Some(Ok(_)) => None,
                 Some(Err(_)) | None => return,
             },
+        };
+        if let Some(message) = send.and_then(|(pc_id, jpeg)| tagged(&pc_id, &jpeg)) {
+            if socket.send(message).await.is_err() {
+                return;
+            }
         }
     }
 }
@@ -765,7 +853,10 @@ mod tests {
         assert!(admin.set_enabled(true).await.status().is_success());
         let mut viewer = open_viewer(&admin).await.expect("viewer should open");
         show(&mut viewer, &["pc-01"]).await;
-        assert_eq!(wanted_soon(&admin, ScreenMonitoringFixture::MAC, "grid").await, "grid");
+        assert_eq!(
+            wanted_soon(&admin, ScreenMonitoringFixture::MAC, "grid").await,
+            "grid"
+        );
         let mut capture = open_capture(&admin).await.expect("capture should open");
         assert_eq!(told(&mut capture).await.as_deref(), Some("grid"));
 
@@ -798,7 +889,10 @@ mod tests {
 
         let mut viewer = open_viewer(&admin).await.expect("viewer should open");
         show(&mut viewer, &["pc-01"]).await;
-        assert_eq!(wanted_soon(&admin, ScreenMonitoringFixture::MAC, "grid").await, "grid");
+        assert_eq!(
+            wanted_soon(&admin, ScreenMonitoringFixture::MAC, "grid").await,
+            "grid"
+        );
         // Overflow the shared queue (128) in one synchronous burst, so this
         // stream's receiver falls behind and the queue drops messages for it.
         let pc = crate::db::pc(&admin.pool, "pc-01").await.expect("pc-01");
@@ -827,7 +921,10 @@ mod tests {
             wanted(&admin.heartbeat_as(pc01, true).await),
             wanted(&admin.heartbeat_as(pc02, true).await),
         ];
-        transcript.note("viewer open, no tile on screen: pc-01, pc-02", &nothing_shown);
+        transcript.note(
+            "viewer open, no tile on screen: pc-01, pc-02",
+            &nothing_shown,
+        );
         assert_eq!(nothing_shown, ["off", "off"]);
 
         // pc-01's tile on screen: only pc-01 is wanted, and its frames reach
@@ -902,6 +999,223 @@ mod tests {
         }
         assert_eq!(&next_frame(&mut sees_01).await[..], b"\x05pc-01one");
         assert_eq!(&next_frame(&mut sees_02).await[..], b"\x05pc-02two");
+    }
+
+    /// Acknowledge `pc_id`'s last frame, as the page does once it is shown.
+    async fn ack(viewer: &mut Ws, pc_id: &str) {
+        let ack = serde_json::json!({ "ack": pc_id }).to_string();
+        viewer
+            .send(tungstenite::Message::Text(ack.into()))
+            .await
+            .expect("acknowledgement should send");
+    }
+
+    /// Every frame the viewer receives within `window`, as text.
+    async fn frames_within(viewer: &mut Ws, window: Duration) -> Vec<String> {
+        let mut frames = Vec::new();
+        let _ = tokio::time::timeout(window, async {
+            while let Some(Ok(message)) = viewer.next().await {
+                if let tungstenite::Message::Binary(frame) = message {
+                    frames.push(String::from_utf8_lossy(&frame[1..]).into_owned());
+                }
+            }
+        })
+        .await;
+        frames
+    }
+
+    /// `pc-01` and `pc-02` on screen for one viewer, both capturing.
+    async fn watching_two(admin: &ScreenMonitoringFixture) -> (Ws, Ws, Ws) {
+        let [pc01, pc02, _] = ScreenMonitoringFixture::MACS;
+        assert!(admin.set_enabled(true).await.status().is_success());
+        let mut viewer = open_viewer(admin).await.expect("viewer should open");
+        show(&mut viewer, &["pc-01", "pc-02"]).await;
+        assert_eq!(wanted_soon(admin, pc01, "grid").await, "grid");
+        assert_eq!(wanted_soon(admin, pc02, "grid").await, "grid");
+        let mut capture01 = open_capture_as(admin, pc01).await.expect("pc-01 capture");
+        let mut capture02 = open_capture_as(admin, pc02).await.expect("pc-02 capture");
+        assert_eq!(told(&mut capture01).await.as_deref(), Some("grid"));
+        assert_eq!(told(&mut capture02).await.as_deref(), Some("grid"));
+        (viewer, capture01, capture02)
+    }
+
+    async fn send_frames(capture: &mut Ws, bodies: impl IntoIterator<Item = String>) {
+        for body in bodies {
+            capture
+                .send(tungstenite::Message::Binary(body.into_bytes().into()))
+                .await
+                .expect("frame should send");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_viewer_that_never_acknowledges_gets_one_frame_per_pc_and_no_backlog() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        let (mut viewer, mut capture01, mut capture02) = watching_two(&admin).await;
+
+        // Three rounds of 20 frames per PC, the viewer never acknowledging.
+        let mut received = Vec::new();
+        for round in 0..3 {
+            send_frames(
+                &mut capture01,
+                (0..20).map(|n| format!("pc-01 {round}.{n}")),
+            )
+            .await;
+            send_frames(
+                &mut capture02,
+                (0..20).map(|n| format!("pc-02 {round}.{n}")),
+            )
+            .await;
+            received.extend(frames_within(&mut viewer, Duration::from_millis(300)).await);
+        }
+        received.sort();
+        transcript.note(
+            "frames received over 120 sent, never acknowledged",
+            &received,
+        );
+        transcript.write("never-acknowledged");
+        assert_eq!(received, ["pc-01pc-01 0.0", "pc-02pc-02 0.0"]);
+    }
+
+    #[tokio::test]
+    async fn a_slow_viewer_always_gets_the_newest_frame_next() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        let (mut viewer, mut capture01, mut capture02) = watching_two(&admin).await;
+        send_frames(&mut capture01, ["pc-01 first".to_owned()]).await;
+        send_frames(&mut capture02, ["pc-02 first".to_owned()]).await;
+        let mut first = frames_within(&mut viewer, Duration::from_millis(300)).await;
+        first.sort();
+        transcript.note("first frames", &first);
+        assert_eq!(first, ["pc-01pc-01 first", "pc-02pc-02 first"]);
+
+        // Each round both PCs send ten frames while the viewer is busy, then
+        // it acknowledges pc-01 only: it gets pc-01's newest, and nothing of
+        // pc-02, whose first frame is still unacknowledged.
+        for round in 0..3 {
+            send_frames(
+                &mut capture01,
+                (0..10).map(|n| format!("pc-01 {round}.{n}")),
+            )
+            .await;
+            send_frames(
+                &mut capture02,
+                (0..10).map(|n| format!("pc-02 {round}.{n}")),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            ack(&mut viewer, "pc-01").await;
+            let next = frames_within(&mut viewer, Duration::from_millis(300)).await;
+            transcript.note(&format!("round {round}: after acknowledging pc-01"), &next);
+            assert_eq!(next, [format!("pc-01pc-01 {round}.9")]);
+        }
+        ack(&mut viewer, "pc-02").await;
+        let next = frames_within(&mut viewer, Duration::from_millis(300)).await;
+        transcript.note("after acknowledging pc-02", &next);
+        transcript.write("slow-viewer");
+        assert_eq!(next, ["pc-02pc-02 2.9"]);
+    }
+
+    #[tokio::test]
+    async fn the_viewer_upgrade_needs_the_exact_origin_and_a_live_owner_session() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        assert!(admin.set_enabled(true).await.status().is_success());
+        let url = admin.feed_url();
+        let cookie = admin.owner_cookie.as_str();
+        let other_port = admin.owner_url.rsplit_once(':').expect("port").0.to_owned() + ":5173";
+        let attempts = [
+            ("no Origin", open(&url, &[("cookie", cookie)]).await.err()),
+            (
+                "foreign Origin",
+                open(
+                    &url,
+                    &[("cookie", cookie), ("origin", "http://evil.example")],
+                )
+                .await
+                .err(),
+            ),
+            (
+                "same host, other port",
+                open(&url, &[("cookie", cookie), ("origin", &other_port)])
+                    .await
+                    .err(),
+            ),
+            (
+                "no Owner Session",
+                open(&url, &[("origin", &admin.owner_url)]).await.err(),
+            ),
+            (
+                "unknown Owner Session",
+                open(
+                    &url,
+                    &[("cookie", "op_owner=nope"), ("origin", &admin.owner_url)],
+                )
+                .await
+                .err(),
+            ),
+            ("own origin", open_viewer(&admin).await.err()),
+        ];
+        transcript.note("refused with (null = opened)", attempts);
+        transcript.write("viewer-upgrade");
+        assert_eq!(
+            attempts.map(|(_, status)| status),
+            [Some(403), Some(403), Some(403), Some(401), Some(401), None]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_owner_session_closes_the_viewer_though_frames_and_acks_flow() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        let (mut viewer, mut capture01, _capture02) = watching_two(&admin).await;
+        // A page showing and acknowledging a frame every 150 ms for `ticks`;
+        // whether the Admin closed the socket meanwhile.
+        async fn watch_for(viewer: &mut Ws, capture: &mut Ws, ticks: usize) -> bool {
+            for n in 0..ticks {
+                if capture
+                    .send(tungstenite::Message::Binary(
+                        format!("frame {n}").into_bytes().into(),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    return true;
+                }
+                match tokio::time::timeout(Duration::from_millis(500), viewer.next()).await {
+                    Ok(Some(Ok(tungstenite::Message::Binary(_)))) => ack(viewer, "pc-01").await,
+                    Ok(Some(Ok(tungstenite::Message::Close(_)) | Err(_)) | None) => return true,
+                    Ok(Some(Ok(_))) | Err(_) => {}
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            false
+        }
+
+        // Most of the idle limit passes with frames and acknowledgements
+        // flowing: still open, since neither counts as human input.
+        admin.advance_owner_clock(crate::auth::OWNER_IDLE_LIMIT - Duration::from_secs(60));
+        let closed_early = watch_for(&mut viewer, &mut capture01, 15).await;
+        transcript.note("idle limit minus a minute: viewer closed", closed_early);
+        assert!(!closed_early);
+
+        // Past the limit: the Admin closes the viewer and the PCs go off.
+        admin.advance_owner_clock(Duration::from_secs(61));
+        let closed = closed_by_admin(&mut viewer).await;
+        let capture_told = told(&mut capture01).await;
+        let [pc01, pc02, _] = ScreenMonitoringFixture::MACS;
+        let wanted_after = [
+            wanted_soon(&admin, pc01, "off").await,
+            wanted_soon(&admin, pc02, "off").await,
+        ];
+        transcript.note("past the idle limit: viewer closed", closed);
+        transcript.note("past the idle limit: pc-01 capture told", &capture_told);
+        transcript.note("past the idle limit: pc-01, pc-02", &wanted_after);
+        transcript.write("owner-session-expiry");
+        assert!(closed);
+        assert_eq!(capture_told.as_deref(), Some("off"));
+        assert_eq!(wanted_after, ["off", "off"]);
     }
 
     #[tokio::test]

@@ -7,7 +7,11 @@
 //! [`ScreenMonitoringFixture::MACS`] (`pc-04` stays unbound) and a live Owner
 //! Session. Tests act only through HTTP and WebSockets.
 
-use std::net::SocketAddr;
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use axum::Router;
 
@@ -32,6 +36,8 @@ pub struct ScreenMonitoringFixture {
     /// `Cookie` header value carrying the Owner Session.
     pub owner_cookie: String,
     pub csrf: String,
+    /// How far the Owner Session clock runs ahead of real time.
+    owner_clock_ahead: Arc<Mutex<Duration>>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) events: EventHub,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -109,6 +115,12 @@ impl ScreenMonitoringFixture {
             .expect("tiles request should complete")
     }
 
+    /// Move the Owner Session clock forward, as if `by` passed with no human
+    /// input.
+    pub fn advance_owner_clock(&self, by: Duration) {
+        *self.owner_clock_ahead.lock().unwrap() += by;
+    }
+
     /// The viewer socket URL, `ws://` form.
     pub fn feed_url(&self) -> String {
         format!("{}/web-admin/screens/feed", self.owner_url).replacen("http://", "ws://", 1)
@@ -164,7 +176,10 @@ pub async fn spawn_screen_monitoring_fixture() -> ScreenMonitoringFixture {
         crate::pending_pc::PendingPcRegistry::new(),
         feeds.clone(),
     );
-    let owner_tokens = OwnerTokens::default();
+    let owner_clock_ahead = Arc::new(Mutex::new(Duration::ZERO));
+    let ahead = owner_clock_ahead.clone();
+    let owner_tokens =
+        OwnerTokens::with_clock(Arc::new(move || Instant::now() + *ahead.lock().unwrap()));
     let grant = owner_tokens.issue().await;
     let owner = screen_monitoring::owner_router(pool.clone(), owner_tokens, feeds);
     let (api_url, api_server) = serve(api).await;
@@ -174,6 +189,7 @@ pub async fn spawn_screen_monitoring_fixture() -> ScreenMonitoringFixture {
         owner_url,
         owner_cookie: format!("op_owner={}", grant.token),
         csrf: grant.csrf,
+        owner_clock_ahead,
         events,
         pool,
         servers: [api_server, owner_server],

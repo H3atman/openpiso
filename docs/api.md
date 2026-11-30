@@ -1428,14 +1428,22 @@ Frames are not evidence: a MAC is spoofable.
 
 A WebSocket upgrade from the Screens page. It needs a live Owner Session
 (`401` otherwise) and an `Origin` equal to the Web Admin's exact origin, port
-included (`403` otherwise).
+included (`403` otherwise; no `Origin`, another host, and the same host at
+another port are all refused).
 
 - Page to Admin: a text message `{"visible": ["pc-01", ...]}`, the whole set
   of PC ids whose tiles are on screen, sent whenever it changes (at most 512
   ids; empty while the tab is hidden). A socket that has sent none wants no
-  PC. Anything else closes the socket.
-- Admin to page: one binary message per Screen Frame of a PC this socket has
-  on screen, `[PC id length: u8][PC id][JPEG]`.
+  PC. And `{"ack": "pc-01"}` once the page has shown that PC's last frame.
+  Anything else closes the socket.
+- Admin to page: binary Screen Frames of the PCs this socket has on screen,
+  `[PC id length: u8][PC id][JPEG]`. Newest frame wins, by acknowledgement:
+  the Admin sends a PC's next frame only after the page acknowledged the
+  previous one, and it is that PC's newest; frames in between are dropped. A
+  page that never acknowledges gets one frame per PC.
+- The Admin re-checks the Owner Session about once a second and closes the
+  socket on idle or absolute expiry. Frames and acknowledgements never count
+  as human input.
 - Turning the switch off closes every viewer socket.
 
 ### Tile list: `GET /web-admin/screens` (`:8080`)
