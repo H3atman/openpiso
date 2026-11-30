@@ -23,6 +23,12 @@
 # throwaway standard (non-admin) local user then tries, before and after the
 # update, every way to plant, replace or modify a file in the staging folder
 # the Guard runs the installer from; each attempt must be denied.
+# Before the genuine update, the Admin offers three bad payloads, each to a
+# freshly restarted Guard and Client: the current installer signed with a key
+# made in this run, the installer cut in half with its genuine signature, and a
+# signature file over the Guard's size limit. Each must be rejected with its
+# reason logged, the Client must keep its process and the Update Cover must
+# never appear; after the first, the Guard must hold instead of retrying.
 
 param(
     [Parameter(Mandatory = $true)]
@@ -179,6 +185,85 @@ function Get-GuardLogLines {
         Sort-Object Name | ForEach-Object { Get-Content -Path $_.FullName })
 }
 
+# Offers $Installer and $Signature as the Admin's Client payload. The Admin
+# names a version only once the signature exists, so it is written last.
+function Set-Payload([string]$Installer, [string]$Signature) {
+    Copy-Item -Path $Installer -Destination (Join-Path $payloadDir "client-setup.exe") -Force
+    Copy-Item -Path $Signature -Destination (Join-Path $payloadDir "client-setup.exe.sig") -Force
+}
+
+# Withdraws the payload, signature first, so the Admin names no version.
+function Clear-Payload {
+    Remove-Item -Path (Join-Path $payloadDir "client-setup.exe.sig") -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path (Join-Path $payloadDir "client-setup.exe") -Force -ErrorAction SilentlyContinue
+}
+
+# Starts a fresh Guard and Client: the Guard's in-memory hold after a failed
+# Client Update is gone, and the new Client's zero-time shutdown grace starts
+# over. Returns once the new Client has reported its endpoint to the new Guard.
+function Restart-GuardAndClient([string]$Tag) {
+    Stop-Service -Name $guardService -Force
+    Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue | Stop-Process -Force
+    $logStart = @(Get-GuardLogLines).Count
+    Start-Service -Name $guardService
+    $reported = Wait-Until {
+        @(Get-GuardLogLines | Select-Object -Skip $logStart | Where-Object { $_ -match "Client reported its Admin endpoint" }).Count -ge 1
+    } 120 2
+    $clientUp = [bool](Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue)
+    Add-Check "${Tag}_fresh_guard_and_client" ([bool]$reported -and $clientUp) "Guard restarted; Client running $clientUp; endpoint reported within 120 s $([bool]$reported)"
+}
+
+# Offers one bad payload to a fresh Guard and Client and watches the Guard
+# reject it. The Client must keep the process it had, the Update Cover must
+# never appear, and the failure must be logged with a reason matching $Reason.
+# With $CheckHold the payload stays offered for 25 s (more than two polls)
+# after the failure, and the Guard must not download it again.
+function Test-BadPayload([string]$Name, [string]$Installer, [string]$Signature, [string]$Reason, [bool]$CheckHold) {
+    Restart-GuardAndClient $Name
+    $clientIds = @(Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue | ForEach-Object Id | Sort-Object)
+    $logStart = @(Get-GuardLogLines).Count
+    Set-Payload $Installer $Signature
+    $offeredAt = Get-Date
+    $seenIds = @{}
+    $coverSeen = $false
+    $failure = $null
+    $failedAt = $null
+    $deadline = $offeredAt.AddSeconds(90)
+    while ((Get-Date) -lt $deadline) {
+        if (Get-Process -Name "openpiso-update-cover" -ErrorAction SilentlyContinue) { $coverSeen = $true }
+        foreach ($id in @(Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue | ForEach-Object Id)) { $seenIds[$id] = $true }
+        if (-not $failure) {
+            $failure = @(Get-GuardLogLines | Select-Object -Skip $logStart | Where-Object { $_ -match "Client Update failed" }) | Select-Object -First 1
+            if ($failure) { $failedAt = Get-Date }
+        }
+        if ($failure -and (-not $CheckHold -or (Get-Date) -ge $failedAt.AddSeconds(25))) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    $lines = @(Get-GuardLogLines | Select-Object -Skip $logStart | Where-Object { $_ -match "Client Update|Client exit accepted|Tamper Kill" })
+    Clear-Payload
+    $clientIdsAfter = @(Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue | ForEach-Object Id | Sort-Object)
+    Set-Content -Path (Join-Path $OutDir "$Name-guard-log.txt") -Value $lines -Encoding UTF8
+    $downloads = @($lines | Where-Object { $_ -match "Admin names a different version; downloading" }).Count
+    $script:updateReport.bad_payloads[$Name] = [ordered]@{
+        client_ids_before = $clientIds
+        client_ids_seen = @($seenIds.Keys | Sort-Object)
+        client_ids_after = $clientIdsAfter
+        update_cover_seen = $coverSeen
+        downloads = $downloads
+        seconds_to_reject = if ($failedAt) { [math]::Round(($failedAt - $offeredAt).TotalSeconds, 1) } else { $null }
+        failure = $failure
+    }
+
+    Add-Check "${Name}_rejected" ([bool]$failure -and $failure -match $Reason) "Guard log has 'Client Update failed' matching '$Reason' within 90 s: $failure"
+    Add-Check "${Name}_client_kept_its_process" ($clientIds.Count -eq 1 -and $seenIds.Count -eq 1 -and $seenIds.ContainsKey($clientIds[0]) -and "$clientIdsAfter" -eq "$clientIds") "Client process ids before $clientIds, seen $($seenIds.Keys -join ','), after $clientIdsAfter"
+    Add-Check "${Name}_no_update_cover" (-not $coverSeen) "no openpiso-update-cover process sampled"
+    $touched = @($lines | Where-Object { $_ -match "signature verified|Update Cover started|stopping the Client|running the installer|Client exit accepted|Tamper Kill detected" })
+    Add-Check "${Name}_client_never_touched" ($touched.Count -eq 0) "Guard log lines past the check: $($touched.Count)"
+    if ($CheckHold) {
+        Add-Check "${Name}_hold" ($downloads -eq 1) "$downloads download(s) while the payload stayed offered 25 s after the failure"
+    }
+}
+
 try {
     $adminInstaller = Find-Installer "admin-web-admin"
     $clientInstaller = Find-Installer "client"
@@ -274,7 +359,8 @@ try {
         Write-Host "::warning::Client Update leg skipped: the Guard could not launch the Client, so there is no console session for the Update Cover"
         [void]$checks.Add([ordered]@{ name = "client_update_skipped"; ok = $true; detail = "no console session (client launched by $clientLaunchedBy)" })
     } elseif ($updateLeg) {
-        $updateEvidence = [ordered]@{}
+        $updateEvidence = [ordered]@{ bad_payloads = [ordered]@{} }
+        $script:updateReport = $updateEvidence
         $logBefore = @(Get-GuardLogLines).Count
         $guardHashBefore = (Get-FileHash -Path $guardExe -Algorithm SHA256).Hash
         $updateEvidence.guard_sha256_before = $guardHashBefore
@@ -319,11 +405,50 @@ try {
         $updateEvidence.standard_user_before = Test-StandardUserWrites $smokeUser $smokePassword $controlDir "before"
         Add-StandardUserChecks $updateEvidence.standard_user_before "before"
 
+        # The current Client, signed with the throwaway key, prepared outside
+        # the payload directory so the Admin offers nothing yet.
+        $signingDir = Join-Path $payloadRoot "openpiso-client-signing"
+        New-Item -ItemType Directory -Path $signingDir -Force | Out-Null
+        $signedInstaller = Join-Path $signingDir "client-setup.exe"
+        Copy-Item -Path $clientInstaller.FullName -Destination $signedInstaller -Force
+        & bun --cwd (Join-Path $repoRoot "apps/client") tauri signer sign -f (Resolve-Path $UpdateKey) -p $UpdateKeyPassword $signedInstaller
+        Add-Check "update_payload_signed" ($LASTEXITCODE -eq 0 -and (Test-Path "$signedInstaller.sig")) "$signedInstaller.sig"
+
+        # Bad payloads (#70). Each is the Admin's own version, so the Admin
+        # offers it, and each must fail before the Client is touched.
+        # Wrong key: a key made here, never the Guard's compiled-in one.
+        $wrongKeyDir = Join-Path $signingDir "wrong-key"
+        New-Item -ItemType Directory -Path $wrongKeyDir -Force | Out-Null
+        $wrongKeyPassword = -join ($alphabet | Get-Random -Count 16)
+        & bun --cwd (Join-Path $repoRoot "apps/client") tauri signer generate --ci -f -w (Join-Path $wrongKeyDir "wrong.key") -p $wrongKeyPassword | Out-Null
+        $wrongKeyInstaller = Join-Path $wrongKeyDir "client-setup.exe"
+        Copy-Item -Path $clientInstaller.FullName -Destination $wrongKeyInstaller -Force
+        & bun --cwd (Join-Path $repoRoot "apps/client") tauri signer sign -f (Join-Path $wrongKeyDir "wrong.key") -p $wrongKeyPassword $wrongKeyInstaller
+        Add-Check "bad_payload_wrong_key_signed" ($LASTEXITCODE -eq 0 -and (Test-Path "$wrongKeyInstaller.sig")) "$wrongKeyInstaller.sig"
+        # Truncated: the first half of the signed installer (its version
+        # resource sits near the start) with the genuine signature.
+        $truncatedInstaller = Join-Path $signingDir "truncated-setup.exe"
+        Copy-Item -Path $signedInstaller -Destination $truncatedInstaller -Force
+        $stream = [IO.File]::Open($truncatedInstaller, [IO.FileMode]::Open)
+        $stream.SetLength([math]::Floor($stream.Length / 2))
+        $stream.Dispose()
+        # Oversized: a 64 KiB signature file, over the Guard's 8 KiB limit.
+        $oversizedSignature = Join-Path $signingDir "oversized.sig"
+        [IO.File]::WriteAllText($oversizedSignature, "A" * 65536)
+        New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+
+        Test-BadPayload "bad_payload_wrong_key" $wrongKeyInstaller "$wrongKeyInstaller.sig" "signature does not verify" $true
+        Test-BadPayload "bad_payload_truncated" $truncatedInstaller "$signedInstaller.sig" "signature does not verify" $false
+        Test-BadPayload "bad_payload_oversized_signature" $signedInstaller $oversizedSignature "installer\.sig: response too large" $false
+
+        # A fresh Guard and Client for the genuine update, so the failed
+        # attempts' hold is gone and the zero-time shutdown grace starts over.
+        Restart-GuardAndClient "update"
+        $logBefore = @(Get-GuardLogLines).Count
+
         # The Admin serves the current Client, signed with the throwaway key.
         $payloadInstaller = Join-Path $payloadDir "client-setup.exe"
-        Copy-Item -Path $clientInstaller.FullName -Destination $payloadInstaller -Force
-        & bun --cwd (Join-Path $repoRoot "apps/client") tauri signer sign -f (Resolve-Path $UpdateKey) -p $UpdateKeyPassword $payloadInstaller
-        Add-Check "update_payload_signed" ($LASTEXITCODE -eq 0 -and (Test-Path "$payloadInstaller.sig")) "$payloadInstaller.sig"
+        Set-Payload $signedInstaller "$signedInstaller.sig"
         $triggeredAt = Get-Date
 
         # Sample until the Guard binary has changed, the Guard and Client are
@@ -386,7 +511,6 @@ try {
         $updateEvidence.payload_sha256 = (Get-FileHash -Path $payloadInstaller -Algorithm SHA256).Hash
         $updateEvidence.staged_installer_sha256 = (Get-FileHash -Path $stagedInstaller -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
         $updateEvidence.staging_acl_after = (Get-Acl -Path $stagingDir).Sddl
-        $script:updateReport = $updateEvidence
 
         Add-Check "update_cover_seen" $coverSeen "openpiso-update-cover process observed"
         if ($guardDownSeen) {
