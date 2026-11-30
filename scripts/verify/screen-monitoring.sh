@@ -211,7 +211,7 @@ if bun "$shot" "$jar" goto /admin/screens wait "PC 03" until "$(tile_img pc-01)"
   click '[data-enlarged] button' until "!document.querySelector('[data-enlarged]') && $(tile_img pc-01)" \
   run "$(big_wanted '."pc-01" == "grid" and ."pc-02" == "grid"')" shot screens-back-to-grid \
   click '[data-pc="pc-01"] button' until "$enlarged_img" run "$(big_wanted '."pc-01" == "enlarged"')" \
-  goto /admin run "$(big_wanted '."pc-01" == "grid" and ."pc-02" == "off"')" run "sleep 1" \
+  goto /admin/dashboard until "location.pathname === '/admin/dashboard'" run "$(big_wanted '."pc-01" == "grid" and ."pc-02" == "off"')" run "sleep 1" \
   >"$big/shot.log" 2>&1; then
   echo "ok   real Screens page: enlarged pc-01 at 1280 px, phone width, back to grid, page left"
 else
@@ -227,8 +227,9 @@ jq --argjson big "$enlarged_bytes" '[.frames[] | select(.pc_id == "pc-01")] as $
      grid_frames: ($f | map(select(.bytes != $big)) | length),
      enlarged_median_gap_ms: ($gaps | sort | .[length / 2 | floor])}' "$big/viewer.json" >"$big/viewer-summary.json"
 cat "$big/viewer-summary.json"
+# Teardown may add a final "off" once the stand-in viewer leaves.
 check "enlarged: one capture socket for pc-01, told each tier change on it" "$big/grid-fleet.json" \
-  '.["pc-01"].capture_opens == 1 and .["pc-01"].socket_told == ["grid", "enlarged", "grid", "enlarged", "grid"]'
+  '.["pc-01"].capture_opens == 1 and .["pc-01"].socket_told[:5] == ["grid", "enlarged", "grid", "enlarged", "grid"]'
 check "enlarged: pc-01 wanted grid, enlarged, grid, enlarged, grid; pc-02 off while enlarged" "$big/grid-fleet.json" \
   '.["pc-01"].transitions == ["grid", "enlarged", "grid", "enlarged", "grid"] and (.["pc-02"].transitions | index("off")) != null'
 check "enlarged: the grid viewer got pc-01's 1280 px frames at about 10 fps, and grid frames around them" \
