@@ -209,7 +209,10 @@ pub async fn run(shared: Arc<SharedState>, app: AppHandle) {
         // The Diagnostic Request uploader (ADR-0078) is a third loop for the
         // same reason: it answers the owner's ask off the Heartbeat path, on
         // its own connection and cadence.
-        crate::diagnostic_request::run(Arc::clone(&shared), boot_mac),
+        crate::diagnostic_request::run(Arc::clone(&shared), boot_mac.clone()),
+        // Screen Monitoring (ADR-0093): its own outbound socket, so capture
+        // never shares the Heartbeat's authority path.
+        crate::screen_capture::run(Arc::clone(&shared), boot_mac),
         run_local_countdown(shared.clone(), app.clone()),
         run_handoff_ingest(shared, app, handoff_config_dir, handoff_main_path),
     );

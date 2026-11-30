@@ -103,7 +103,9 @@ pub async fn serve(
     forwarded_log: Arc<ForwardedLogSink>,
     diagnostic_requests: DiagnosticRequestRegistry,
     pending_pcs: PendingPcRegistry,
+    screen_feeds: crate::screen_monitoring::ScreenFeeds,
 ) -> Result<(), String> {
+    let screen_router = crate::screen_monitoring::capture_router(pool.clone(), screen_feeds);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", 3210))
         .await
         .map_err(|error| format!("could not bind 0.0.0.0:3210: {error}"))?;
@@ -124,6 +126,7 @@ pub async fn serve(
             diagnostic_requests,
             pending_pcs,
         )
+        .merge(screen_router)
         .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await

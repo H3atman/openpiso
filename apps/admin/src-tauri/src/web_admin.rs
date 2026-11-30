@@ -309,7 +309,15 @@ where
     }
 }
 
-pub async fn serve(state: OwnerServerState) -> Result<(), String> {
+pub async fn serve(
+    state: OwnerServerState,
+    screen_feeds: crate::screen_monitoring::ScreenFeeds,
+) -> Result<(), String> {
+    let screen_router = crate::screen_monitoring::viewer_router(
+        state.pool.clone(),
+        state.owner_tokens.clone(),
+        screen_feeds,
+    );
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", 8080))
         .await
         .map_err(|error| format!("could not bind 0.0.0.0:8080: {error}"))?;
@@ -318,7 +326,9 @@ pub async fn serve(state: OwnerServerState) -> Result<(), String> {
     // a forwarded header — is the correct source.
     axum::serve(
         listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        router(state)
+            .merge(screen_router)
+            .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await
     .map_err(|error| error.to_string())

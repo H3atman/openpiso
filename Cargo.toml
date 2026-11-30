@@ -27,7 +27,7 @@ argon2 = { version = "0.5", features = ["std"] }
 # OpenPiso never creates new bcrypt hashes. Remove once all accounts are Argon2.
 bcrypt = "0.16"
 chrono = { version = "0.4", features = ["serde"] }
-axum = { version = "0.8", features = ["multipart"] }
+axum = { version = "0.8", features = ["multipart", "ws"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
 rand = "0.9"

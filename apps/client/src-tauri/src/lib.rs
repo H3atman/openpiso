@@ -11,6 +11,7 @@ mod guard_client;
 mod kiosk_hardening;
 mod mac_address;
 mod offline_shutdown;
+mod screen_capture;
 mod shutdown;
 mod startup_arbitration;
 mod startup_placeholder;

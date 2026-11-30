@@ -20,6 +20,7 @@
   import { applyThemeRecord, appliedThemeVersion } from "$lib/theme";
   import LayoutDashboardIcon from "@lucide/svelte/icons/layout-dashboard";
   import SettingsIcon from "@lucide/svelte/icons/settings";
+  import MonitorIcon from "@lucide/svelte/icons/monitor";
   import ActivityIcon from "@lucide/svelte/icons/activity";
   import TicketIcon from "@lucide/svelte/icons/ticket";
   import SlidersHorizontalIcon from "@lucide/svelte/icons/sliders-horizontal";
@@ -36,6 +37,7 @@
   // paint after it — ships only the code that screen needs, instead of one
   // bundle containing every admin page.
   const DashboardPage = lazy(() => import("$lib/pages/DashboardPage.svelte"));
+  const ScreensPage = lazy(() => import("$lib/pages/ScreensPage.svelte"));
   const SettingsPage = lazy(() => import("$lib/pages/SettingsPage.svelte"));
   const VouchersPage = lazy(() => import("$lib/pages/VouchersPage.svelte"));
   const AdjustmentsPage = lazy(() => import("$lib/pages/AdjustmentsPage.svelte"));
@@ -72,6 +74,7 @@
 
   const navItems = $derived<NavItem[]>([
     { id: "/admin/dashboard", title: "Dashboard", icon: LayoutDashboardIcon },
+    { id: "/admin/screens", title: "Screens", icon: MonitorIcon },
     { id: "/admin/vouchers", title: "Vouchers", icon: TicketIcon, group: "Money" },
     {
       id: "/admin/adjustments",
@@ -356,6 +359,10 @@
           {/await}
         {:else if router.route.page === "transfers"}
           {#await TransfersPage() then { default: Page }}
+            <Page />
+          {/await}
+        {:else if router.route.page === "screens"}
+          {#await ScreensPage() then { default: Page }}
             <Page />
           {/await}
         {:else if router.route.page === "reports"}
