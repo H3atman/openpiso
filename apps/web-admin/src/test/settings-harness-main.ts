@@ -289,6 +289,7 @@ const fixtures: Record<string, unknown> = {
   "GET /web-admin/notifications/unread-count": unreadCount,
   "GET /web-admin/notifications": alerts,
   "GET /web-admin/diagnostics-mode": diagnosticsMode,
+  "GET /web-admin/screen-monitoring": { enabled: false },
   "GET /web-admin/update": appUpdate,
   "POST /web-admin/activity": { ok: true },
   "GET /web-admin/economy": economy,

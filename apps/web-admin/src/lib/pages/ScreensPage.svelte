@@ -12,7 +12,8 @@
     const socket = new WebSocket(`${scheme}://${location.host}/web-admin/screens/feed`);
     socket.binaryType = "arraybuffer";
     socket.onopen = () => (status = "Waiting for a Screen Frame…");
-    socket.onclose = () => (status = "Disconnected. Reload to watch again.");
+    // The Admin closes the feed when Screen Monitoring is turned off.
+    socket.onclose = () => (status = "Screen Feed ended. Reload to watch again.");
     socket.onmessage = (event: MessageEvent<ArrayBuffer>) => {
       const bytes = new Uint8Array(event.data);
       const idLength = bytes[0];

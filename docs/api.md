@@ -1192,6 +1192,13 @@ Responses:
 - **4xx/5xx** for other failures (structurally malformed body, server error).
   The client maps these to the existing "Can't reach the server" copy.
 
+#### Screen Monitoring wanted state {#screen-capture}
+
+Every 200 response also carries `"screen_capture": "off" | "grid"`: what the
+Admin wants this PC to capture for [Screen Monitoring](#screen-monitoring)
+right now. The same field is on every `pc.updated` event. Older Clients ignore
+it, and a Client reads an absent or unknown value as `"off"`.
+
 #### Diagnostic Request on the response (optional) {#diagnostic-request}
 
 When an owner has placed a **Diagnostic Request** for this PC (ADR-0078,
@@ -1357,6 +1364,11 @@ event: coin.accepted
 data: {"pc_id":"pc-01","amount_cents":500,"seconds_added":2100,"coin_promo_bonus_seconds":600}
 ```
 
+Every `pc.updated` event carries `screen_capture` (see the
+[heartbeat field](#screen-capture)). When the wanted state changes, each
+open stream also gets a fresh `pc.updated` snapshot. That change signal never
+drops, so a stream that fell behind the shared queue still learns it.
+
 The server sends keep-alive comments every 10 seconds. Clients must
 reconnect when the stream closes and continue using heartbeats for
 liveness and state reconciliation.
@@ -1380,6 +1392,39 @@ read-only PC queries use the derived current state; the SSE filter is scoped to
 the resolved `pc_id` server-side, so a single subscription never sees state
 for the wrong row. When the Client later loses the server, its separate Offline
 Shutdown Countdown is governed by ADR-0045 and cached Offline Grace.
+
+## Screen Monitoring (ADR-0094) {#screen-monitoring}
+
+View-only pictures of each PC's primary display, relayed through Admin memory
+and never stored. A shop-wide switch, `GET`/`PUT /web-admin/screen-monitoring`
+(see the owner table), is off on a fresh database. While it is off, both
+sockets below are refused with `403`, and every Client is told `"off"`. While
+it is on, every PC is wanted at `"grid"` exactly while at least one viewer
+socket is open. Watching writes no Audit Log entry.
+
+### Capture socket: `GET /api/screen/capture` (`:3210`)
+
+A WebSocket upgrade from the Client, opened only after the Client is told
+`"grid"` on its event stream or heartbeat. The PC is identified by the
+bound `X-OpenPiso-Mac` header alone (`401` without it or for an unknown MAC).
+Frames are not evidence: a MAC is spoofable.
+
+- Admin to Client: a text message with the wanted tier (`"grid"`) when the
+  socket opens and whenever it changes. On `"off"` the Admin closes the
+  socket. Turning the switch off closes every capture socket.
+- Client to Admin: one binary message per Screen Frame, a JPEG (about 480 px
+  wide, about 2 fps for `grid`). The socket's maximum message and frame size
+  is 512 KB.
+- The Client stops capturing on `"off"` from either path and whenever the
+  socket drops. If it is still told `"grid"`, it reconnects after 5 seconds.
+
+### Viewer socket: `GET /web-admin/screens/feed` (`:8080`)
+
+A WebSocket upgrade from the Screens page. It needs a live Owner Session
+(`401` otherwise) and an `Origin` equal to the Web Admin's exact origin, port
+included (`403` otherwise). While open, it counts as an Owner watching. Each
+binary message is `[PC id length: u8][PC id][JPEG]`. Turning the switch off
+closes every viewer socket.
 
 ## Coin events
 
@@ -2043,6 +2088,8 @@ list, create, download, delete, schedule, or restore Backups.
 | `POST /web-admin/audit/export`                     | `export_audit_log_csv`         | returns CSV (as a JSON string); `created_at` is local wall clock so the export matches the viewer, and the export ignores `offset` so it always covers the whole filtered set |
 | `POST /web-admin/diagnostics/search`               | `search_diagnostic_log`        |                                                                                                                                        |
 | `GET /web-admin/diagnostics-mode`                   | –                              | Diagnostics Mode (ADR-0081): `{ "enabled": bool }`; the shop-wide visibility flag for the Diagnostics page, toggled from Settings → Security; defaults to off; visibility only — never a security boundary |
+| `GET /web-admin/screen-monitoring`                  | –                              | Screen Monitoring (ADR-0094): `{ "enabled": bool }`; the shop-wide switch in Settings → Security; defaults to off |
+| `PUT /web-admin/screen-monitoring`                  | –                              | `{ "enabled": bool }` → `{ "enabled": bool }` (stored state); Owner Session, no PIN step-up; appends `screen_monitoring_settings_updated`; turning it off closes every viewer and capture socket ([Screen Monitoring](#screen-monitoring)) |
 | `PUT /web-admin/diagnostics-mode`                   | –                              | `{ "enabled": bool }` → `{ "enabled": bool }` (stored state); requires an authenticated Owner Session, no PIN step-up; appends `diagnostics_mode_updated` recording the new state |
 | `POST /web-admin/manual-adjustment`                | `create_manual_adjustment`     |                                                                                                                                        |
 | `GET /web-admin/settings`                          | –                              | `{ "shop_name": string, "shutdown_grace_seconds": number, "offline_grace_seconds": number }` (non-secret only)                     |

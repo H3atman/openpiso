@@ -73,6 +73,10 @@ pub struct PcResponse {
     /// nonce, on its own uploader task, never on this one.
     #[serde(default)]
     diagnostic_request_nonce: Option<String>,
+    /// Screen Monitoring wanted capture state (ADR-0094). Older Admins omit
+    /// it, which reads as `off`.
+    #[serde(default)]
+    pub(crate) screen_capture: crate::screen_capture::ScreenCapture,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -364,6 +368,9 @@ async fn run_heartbeats(
                             if let Some(nonce) = pc.diagnostic_request_nonce.as_deref() {
                                 crate::diagnostic_request::on_heartbeat_nonce(nonce);
                             }
+                            // Screen Monitoring rides every response, like
+                            // the nonce, and is not authority (ADR-0094).
+                            crate::screen_capture::follow(&shared, pc.screen_capture);
                             let tamper_kill_acknowledged = pc.tamper_kill_acknowledged;
                             let theme_version = pc.theme_version;
                             // While a relaunch report is pending, this is the
@@ -709,6 +716,7 @@ async fn consume_event_stream(
             buffer.drain(..delimiter_length);
 
             if let Some(pc) = parse_sse_event::<PcResponse>(&event, "pc.updated") {
+                crate::screen_capture::follow(shared, pc.screen_capture);
                 if should_defer_event_stream_snapshot(
                     *shared.pending_tamper_kill.read().await,
                     stream_generation,

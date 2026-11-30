@@ -1,11 +1,14 @@
-//! Screen Monitoring capture session (ADR-0094), thin slice (#53).
+//! Screen Monitoring capture session (ADR-0094).
 //!
-//! The Client keeps one outbound WebSocket to the Admin's
-//! `/api/screen/capture`; it opens no listener. The Admin says `grid` while an
-//! owner is watching and `off` otherwise. While `grid`, a capture thread takes
-//! the next frame from a [`FrameSource`], shrinks it to about 480 px wide,
-//! encodes it as JPEG, and the socket sends it as one binary Screen Frame.
-//! Capture stops when the socket drops. Nothing is written to disk.
+//! The Admin puts the wanted capture state (`off` or `grid`) on every event
+//! stream update and heartbeat response; [`follow`] records it. While it is
+//! `grid` the Client opens one outbound WebSocket to the Admin's
+//! `/api/screen/capture` (it opens no listener), and the Admin repeats the
+//! tier or says `off` down that socket. While told `grid`, a capture thread
+//! takes the next frame from a [`FrameSource`], shrinks it to about 480 px
+//! wide, encodes it as JPEG, and the socket sends it as one binary Screen
+//! Frame. Capture stops on `off`, from either path, and when the socket
+//! drops. Nothing is written to disk. There is no Client UI.
 
 // Only Windows has a frame source, so off Windows the session is unused.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -19,6 +22,8 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
 use crate::{client_connection::IdentityMac, state::SharedState};
@@ -27,7 +32,26 @@ use crate::{client_connection::IdentityMac, state::SharedState};
 const GRID_INTERVAL: Duration = Duration::from_millis(500);
 const GRID_WIDTH: u32 = 480;
 const JPEG_QUALITY: u8 = 70;
+/// Pause before reopening a capture socket that dropped while still wanted.
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+
+/// The capture state the Admin wants from this PC. A tier this Client does
+/// not know reads as `off`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenCapture {
+    Grid,
+    #[default]
+    #[serde(other)]
+    Off,
+}
+
+/// Record the wanted state from an event stream update or heartbeat.
+pub(crate) fn follow(shared: &SharedState, wanted: ScreenCapture) {
+    shared
+        .screen_capture
+        .send_if_modified(|current| std::mem::replace(current, wanted) != wanted);
+}
 
 /// One captured desktop image: tightly packed BGRA, `width * height * 4` bytes.
 pub(crate) struct Frame {
@@ -38,7 +62,7 @@ pub(crate) struct Frame {
 
 /// The one seam of the capture session: something that yields the current
 /// picture of the primary display. Desktop Duplication on Windows; a fake in
-/// later tests.
+/// tests.
 pub(crate) trait FrameSource {
     fn next_frame(&mut self) -> Result<&Frame, String>;
 }
@@ -56,21 +80,35 @@ pub(crate) async fn run(shared: Arc<SharedState>, boot_mac: IdentityMac) {
     let _ = (shared, boot_mac);
 }
 
-/// Hold the capture socket open, reconnecting after it drops. `open_source`
-/// runs on the capture thread, because a Windows source is not `Send`.
+/// Open the capture socket whenever the Admin wants a picture, and keep it
+/// only while it does. `open_source` runs on the capture thread, because a
+/// Windows source is not `Send`.
 async fn run_with<S, F>(shared: Arc<SharedState>, boot_mac: IdentityMac, open_source: F)
 where
     S: FrameSource + 'static,
-    F: Fn() -> Result<S, String> + Copy + Send + 'static,
+    F: Fn() -> Result<S, String> + Clone + Send + 'static,
 {
+    let mut wanted = shared.screen_capture.subscribe();
     loop {
+        if wanted
+            .wait_for(|wanted| *wanted != ScreenCapture::Off)
+            .await
+            .is_err()
+        {
+            return;
+        }
         let server_url = shared.config.read().await.server_url.clone();
         let mac = crate::client_connection::resolve_request_mac(&boot_mac, &server_url);
         match connect(&server_url, &mac).await {
-            Ok(socket) => capture_while_connected(socket, open_source).await,
+            Ok(socket) => capture_while_connected(socket, &mut wanted, open_source.clone()).await,
             Err(error) => tracing::debug!("screen capture socket unavailable: {error}"),
         }
-        tokio::time::sleep(RECONNECT_DELAY).await;
+        // Still wanted after a drop: retry, but not before the delay.
+        let _ = tokio::time::timeout(
+            RECONNECT_DELAY,
+            wanted.wait_for(|wanted| *wanted == ScreenCapture::Off),
+        )
+        .await;
     }
 }
 
@@ -96,10 +134,13 @@ async fn connect(server_url: &str, mac: &IdentityMac) -> Result<Socket, String> 
     Ok(socket)
 }
 
-/// Follow the Admin's `grid` / `off` and send frames until the socket ends,
-/// then stop the capture thread.
-async fn capture_while_connected<S, F>(socket: Socket, open_source: F)
-where
+/// Send frames while the Admin says `grid` on the socket, until either path
+/// says `off` or the socket ends; then stop the capture thread.
+async fn capture_while_connected<S, F>(
+    socket: Socket,
+    wanted: &mut watch::Receiver<ScreenCapture>,
+    open_source: F,
+) where
     S: FrameSource + 'static,
     F: Fn() -> Result<S, String> + Send + 'static,
 {
@@ -116,10 +157,17 @@ where
     let (mut write, mut read) = socket.split();
     loop {
         tokio::select! {
-            message = read.next() => match message {
-                Some(Ok(Message::Text(wanted))) => {
-                    capturing.store(wanted.as_str() == "grid", Ordering::Relaxed);
+            changed = wanted.changed() => {
+                if changed.is_err() || *wanted.borrow() == ScreenCapture::Off {
+                    let _ = write.send(Message::Close(None)).await;
+                    break;
                 }
+            }
+            message = read.next() => match message {
+                Some(Ok(Message::Text(tier))) => match tier.as_str() {
+                    "grid" => capturing.store(true, Ordering::Relaxed),
+                    _ => break,
+                },
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => {}
             },
@@ -375,5 +423,138 @@ mod desktop_duplication {
             }
             Ok(&self.frame)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The capture session with a fake frame source against a test Admin (the
+    //! real routers), steered by real heartbeat responses.
+
+    use std::sync::atomic::AtomicUsize;
+
+    use openpiso_admin_lib::screen_monitoring_harness::{
+        spawn_screen_monitoring_fixture, ScreenMonitoringFixture,
+    };
+    use tokio_tungstenite::tungstenite;
+
+    use super::*;
+    use crate::client_connection::PcResponse;
+
+    /// A grey 960x540 desktop that counts every frame taken.
+    struct FakeSource {
+        frame: Frame,
+        taken: Arc<AtomicUsize>,
+    }
+
+    impl FrameSource for FakeSource {
+        fn next_frame(&mut self) -> Result<&Frame, String> {
+            self.taken.fetch_add(1, Ordering::SeqCst);
+            Ok(&self.frame)
+        }
+    }
+
+    /// Feed the Client a real heartbeat response, as the heartbeat loop does.
+    async fn heartbeat(admin: &ScreenMonitoringFixture, shared: &SharedState) -> ScreenCapture {
+        let pc: PcResponse = serde_json::from_value(admin.heartbeat().await).expect("PcResponse");
+        follow(shared, pc.screen_capture);
+        pc.screen_capture
+    }
+
+    async fn open_viewer(admin: &ScreenMonitoringFixture) -> Socket {
+        let mut request = admin.feed_url().into_client_request().expect("request");
+        let headers = request.headers_mut();
+        headers.insert("cookie", admin.owner_cookie.parse().expect("cookie"));
+        headers.insert("origin", admin.owner_url.parse().expect("origin"));
+        tokio_tungstenite::connect_async(request)
+            .await
+            .expect("viewer should open")
+            .0
+    }
+
+    /// The frame count once it has held still for a second and a half.
+    async fn settled(taken: &AtomicUsize) -> usize {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let before = taken.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let after = taken.load(Ordering::SeqCst);
+        assert_eq!(before, after, "capture should have stopped");
+        after
+    }
+
+    async fn next_frame(viewer: &mut Socket) -> Vec<u8> {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), viewer.next())
+                .await
+                .expect("a frame should arrive")
+            {
+                Some(Ok(Message::Binary(frame))) => return frame.to_vec(),
+                Some(Ok(_)) => {}
+                other => panic!("viewer ended: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn capture_session_starts_on_grid_and_stops_on_off_and_on_socket_drop() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        assert!(admin.set_enabled(true).await.status().is_success());
+        let shared = Arc::new(SharedState::default());
+        shared.config.write().await.server_url = admin.api_url.clone();
+        let taken = Arc::new(AtomicUsize::new(0));
+        let source_taken = taken.clone();
+        let session = tokio::spawn(run_with(
+            shared.clone(),
+            Some(ScreenMonitoringFixture::MAC.to_owned()),
+            move || {
+                Ok(FakeSource {
+                    frame: Frame {
+                        width: 960,
+                        height: 540,
+                        bgra: vec![128; 960 * 540 * 4],
+                    },
+                    taken: source_taken.clone(),
+                })
+            },
+        ));
+
+        // Off: nobody watching, so nothing is captured.
+        assert_eq!(heartbeat(&admin, &shared).await, ScreenCapture::Off);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(taken.load(Ordering::SeqCst), 0, "no frame while off");
+
+        // Grid: a viewer opens, the next heartbeat says grid, frames flow.
+        let mut viewer = open_viewer(&admin).await;
+        assert_eq!(heartbeat(&admin, &shared).await, ScreenCapture::Grid);
+        let frame = next_frame(&mut viewer).await;
+        let id_len = usize::from(frame[0]);
+        assert_eq!(&frame[1..=id_len], b"pc-01");
+        assert_eq!(&frame[1 + id_len..3 + id_len], [0xFF, 0xD8], "a JPEG");
+
+        // Off: the viewer leaves and the next heartbeat says off.
+        viewer.close(None).await.expect("viewer should close");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(heartbeat(&admin, &shared).await, ScreenCapture::Off);
+        let after_off = settled(&taken).await;
+
+        // Socket drop: watched again, then the switch goes off. The Client
+        // still believes grid (no heartbeat since), yet the dropped socket
+        // stops capture and the refused reconnect starts none.
+        let _viewer = open_viewer(&admin).await;
+        assert_eq!(heartbeat(&admin, &shared).await, ScreenCapture::Grid);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while taken.load(Ordering::SeqCst) == after_off {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("capture should restart on grid");
+        assert!(admin.set_enabled(false).await.status().is_success());
+        settled(&taken).await;
+        assert_eq!(*shared.screen_capture.borrow(), ScreenCapture::Grid);
+        let refused = tokio_tungstenite::connect_async(admin.capture_url()).await;
+        assert!(matches!(refused, Err(tungstenite::Error::Http(_))));
+
+        session.abort();
     }
 }

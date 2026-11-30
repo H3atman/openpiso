@@ -43,6 +43,7 @@ use crate::{
         ShopStatus, TamperKillAck, ThemeSettings, VoucherRedeemInput, WheelSpinResponse,
     },
     pending_pc::PendingPcRegistry,
+    screen_monitoring::{ScreenCapture, ScreenFeeds},
     sessions::{IdentityHeartbeatInput, SessionStore, TamperKillReport, TamperKillReportAge},
     shutdown,
 };
@@ -82,6 +83,9 @@ struct ServerState {
     /// Pending PCs (ADR-0090): unknown Clients the heartbeat remembers so the
     /// owner can approve them from the Web Admin.
     pending_pcs: PendingPcRegistry,
+    /// Screen Monitoring (ADR-0094): the wanted capture state every event
+    /// stream update and heartbeat response carries.
+    screen_feeds: ScreenFeeds,
 }
 
 impl FromRef<ServerState> for AccountTokens {
@@ -103,9 +107,8 @@ pub async fn serve(
     forwarded_log: Arc<ForwardedLogSink>,
     diagnostic_requests: DiagnosticRequestRegistry,
     pending_pcs: PendingPcRegistry,
-    screen_feeds: crate::screen_monitoring::ScreenFeeds,
+    screen_feeds: ScreenFeeds,
 ) -> Result<(), String> {
-    let screen_router = crate::screen_monitoring::capture_router(pool.clone(), screen_feeds);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", 3210))
         .await
         .map_err(|error| format!("could not bind 0.0.0.0:3210: {error}"))?;
@@ -125,8 +128,8 @@ pub async fn serve(
             forwarded_log,
             diagnostic_requests,
             pending_pcs,
+            screen_feeds,
         )
-        .merge(screen_router)
         .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await
@@ -151,6 +154,7 @@ pub(crate) fn router(
         forwarded_log,
         DiagnosticRequestRegistry::new(),
         PendingPcRegistry::new(),
+        ScreenFeeds::off(),
     )
 }
 
@@ -165,7 +169,9 @@ pub(crate) fn router_with_throttle(
     forwarded_log: Arc<ForwardedLogSink>,
     diagnostic_requests: DiagnosticRequestRegistry,
     pending_pcs: PendingPcRegistry,
+    screen_feeds: ScreenFeeds,
 ) -> Router {
+    let capture = crate::screen_monitoring::capture_router(pool.clone(), screen_feeds.clone());
     Router::new()
         .route("/api/health", get(health))
         .route("/api/shop", get(shop_info))
@@ -232,7 +238,9 @@ pub(crate) fn router_with_throttle(
             guards,
             diagnostic_requests,
             pending_pcs,
+            screen_feeds,
         })
+        .merge(capture)
 }
 
 /// Read the trimmed `X-OpenPiso-Mac` header value, when present. The
@@ -1202,6 +1210,7 @@ async fn identity_heartbeat(
     let diagnostic_request_nonce = state
         .diagnostic_requests
         .pending(&pc.id, chrono::Utc::now());
+    let screen_capture = state.screen_feeds.wanted(&pc.id);
     Ok(Json(HeartbeatResponse {
         pc,
         attendance_supported: true,
@@ -1209,6 +1218,7 @@ async fn identity_heartbeat(
         tamper_kill_acknowledged,
         tamper_kill_subject,
         diagnostic_request_nonce,
+        screen_capture,
     }))
 }
 
@@ -1349,6 +1359,7 @@ async fn identity_events(
     };
     let receiver = state.events.subscribe();
     let coin_receiver = state.events.subscribe_coins();
+    let screen_changes = state.screen_feeds.changes();
     let mut initial_pc = state
         .events
         .stamp_shop_status(state.sessions.enrich_pc(resolved.clone()).await);
@@ -1357,16 +1368,38 @@ async fn identity_events(
     // immediately instead of a momentary `active` (ADR-0034).
     initial_pc.power_state =
         shutdown::power_state(&initial_pc.status, initial_pc.remaining_seconds);
+    let feeds = state.screen_feeds.clone();
     let updates_pc_id = resolved.id.clone();
     let updates = BroadcastStream::new(receiver).filter_map(move |result| {
         let updates_pc_id = updates_pc_id.clone();
+        let feeds = feeds.clone();
         async move {
             match result {
-                Ok(pc) if pc.id == updates_pc_id => Some(Ok(sse_pc_event(&pc))),
+                Ok(pc) if pc.id == updates_pc_id => {
+                    Some(Ok(sse_pc_event(&pc, feeds.wanted(&pc.id))))
+                }
                 Ok(_) | Err(_) => None,
             }
         }
     });
+    // A change in the wanted capture state sends a fresh snapshot. It rides a
+    // `watch`, which never drops its latest value, so a stream that lagged
+    // behind the shared queue still learns it (ADR-0094).
+    let screen_state = state.clone();
+    let screen_pc_id = resolved.id.clone();
+    let screen =
+        tokio_stream::wrappers::WatchStream::from_changes(screen_changes).filter_map(move |_| {
+            let state = screen_state.clone();
+            let pc_id = screen_pc_id.clone();
+            async move {
+                let pc = db::pc(&state.pool, &pc_id).await.ok()?;
+                let mut pc = state
+                    .events
+                    .stamp_shop_status(state.sessions.enrich_pc(pc).await);
+                pc.power_state = shutdown::power_state(&pc.status, pc.remaining_seconds);
+                Some(Ok(sse_pc_event(&pc, state.screen_feeds.wanted(&pc_id))))
+            }
+        });
     let coins_pc_id = resolved.id.clone();
     let coins = BroadcastStream::new(coin_receiver).filter_map(move |result| {
         let coins_pc_id = coins_pc_id.clone();
@@ -1379,10 +1412,11 @@ async fn identity_events(
             }
         }
     });
-    let initial = stream::once(async move { Ok(sse_pc_event(&initial_pc)) });
+    let initial_capture = state.screen_feeds.wanted(&resolved.id);
+    let initial = stream::once(async move { Ok(sse_pc_event(&initial_pc, initial_capture)) });
 
     Ok(
-        Sse::new(initial.chain(stream::select(updates, coins))).keep_alive(
+        Sse::new(initial.chain(stream::select(stream::select(updates, screen), coins))).keep_alive(
             KeepAlive::new()
                 .interval(Duration::from_secs(10))
                 .text("keep-alive"),
@@ -1413,11 +1447,12 @@ fn sse_coin_event(transaction: &CoinTransaction) -> Event {
         .unwrap_or_else(|_| Event::default().event("coin.accepted"))
 }
 
-fn sse_pc_event(pc: &Pc) -> Event {
+fn sse_pc_event(pc: &Pc, screen_capture: ScreenCapture) -> Event {
     Event::default().event("pc.updated").data(
         serde_json::to_string(&crate::models::ClientPcResponse {
             pc,
             attendance_supported: true,
+            screen_capture,
         })
         .unwrap_or_else(|_| "{}".to_owned()),
     )
@@ -1553,6 +1588,7 @@ mod tests {
                         crate::forwarded_log::test_forwarded_log(),
                         DiagnosticRequestRegistry::new(),
                         PendingPcRegistry::new(),
+                        ScreenFeeds::off(),
                     )
                     .into_make_service_with_connect_info::<SocketAddr>(),
                 )
@@ -4267,6 +4303,7 @@ mod tests {
                     sink,
                     diagnostic_requests,
                     PendingPcRegistry::new(),
+                    ScreenFeeds::off(),
                 )
                 .into_make_service_with_connect_info::<SocketAddr>(),
             )

@@ -316,7 +316,7 @@ pub async fn serve(
     state: OwnerServerState,
     screen_feeds: crate::screen_monitoring::ScreenFeeds,
 ) -> Result<(), String> {
-    let screen_router = crate::screen_monitoring::viewer_router(
+    let screen_router = crate::screen_monitoring::owner_router(
         state.pool.clone(),
         state.owner_tokens.clone(),
         screen_feeds,
@@ -3850,6 +3850,7 @@ mod tests {
             crate::forwarded_log::test_forwarded_log(),
             state.diagnostic_requests.clone(),
             state.pending_pcs.clone(),
+            crate::screen_monitoring::ScreenFeeds::off(),
         );
         tokio::spawn(async move {
             axum::serve(

@@ -38,6 +38,7 @@ import type {
   DetectedSerialPort,
   DetectedTelegramChat,
   DiagnosticsMode,
+  ScreenMonitoring,
   EconomySettings,
   EconomySettingsInput,
   HostDiagnostics,
@@ -1056,6 +1057,21 @@ export function getDiagnosticsMode(): Promise<DiagnosticsMode> {
 /// Owner Session only (no PIN step-up, ADR-0081) and is audited.
 export function setDiagnosticsMode(enabled: boolean): Promise<DiagnosticsMode> {
   return request<DiagnosticsMode>("/web-admin/diagnostics-mode", {
+    method: "PUT",
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+/// `GET /web-admin/screen-monitoring` — the shop-wide Screen Monitoring switch
+/// (ADR-0094), off by default.
+export function getScreenMonitoring(): Promise<ScreenMonitoring> {
+  return request<ScreenMonitoring>("/web-admin/screen-monitoring");
+}
+
+/// `PUT /web-admin/screen-monitoring` — flip the switch. Owner Session only,
+/// audited; turning it off ends every Screen Feed at once.
+export function setScreenMonitoring(enabled: boolean): Promise<ScreenMonitoring> {
+  return request<ScreenMonitoring>("/web-admin/screen-monitoring", {
     method: "PUT",
     body: JSON.stringify({ enabled }),
   });

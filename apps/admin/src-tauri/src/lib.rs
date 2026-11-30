@@ -33,6 +33,8 @@ mod pending_pc;
 mod reports;
 mod run_record;
 mod screen_monitoring;
+#[cfg(any(test, feature = "test-harness"))]
+pub mod screen_monitoring_harness;
 mod serial_port_detection;
 mod server;
 mod sessions;
@@ -289,7 +291,10 @@ pub fn run() {
             let server_diagnostic_requests = diagnostic_requests.clone();
             // Screen Monitoring (ADR-0094): the `:3210` capture socket and the
             // `:8080` viewer socket share one in-memory hub.
-            let screen_feeds = screen_monitoring::ScreenFeeds::default();
+            let screen_feeds = tauri::async_runtime::block_on(
+                screen_monitoring::ScreenFeeds::load(&pool),
+            )
+            .map_err(|error| format!("could not load Screen Monitoring: {error}"))?;
             let server_screen_feeds = screen_feeds.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = server::serve(

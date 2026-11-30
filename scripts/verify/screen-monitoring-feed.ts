@@ -1,82 +1,176 @@
-// Stand-in Client and viewer for the Screen Monitoring thin slice (#53).
-// Usage: bun screen-monitoring-feed.ts <out dir> <mac> <cookie header> <jpeg> [hold seconds]
-// The Client connects to :3210 and pushes <jpeg> twice a second while told
-// "grid". Unless hold > 0, a viewer then connects to :8080 and the run asserts
-// the relay; with hold > 0 the Client just feeds for that long (for the browser).
+// Stand-in Client and viewer for Screen Monitoring (#53, #55).
+// Usage: bun screen-monitoring-feed.ts <out dir> <mac> <cookie header> <csrf> <jpeg> [hold seconds]
+// The stand-in Client heartbeats every 250 ms, opens its capture socket on
+// :3210 only while the heartbeat says "grid", sends <jpeg> twice a second
+// while the socket says "grid", and closes it on "off". Unless hold > 0, a
+// viewer on :8080 watches, leaves, watches again, and the run turns the switch
+// off while it watches. With hold > 0 a viewer-less Client just follows the
+// heartbeat for that long (the browser is the viewer).
 import { readFileSync, writeFileSync } from "node:fs";
 
-const [outDir, mac, cookie, jpegPath, holdArg = "0"] = process.argv.slice(2);
+const [outDir, mac, cookie, csrf, jpegPath, holdArg = "0"] = process.argv.slice(2);
 const jpeg = readFileSync(jpegPath);
 const hold = Number(holdArg);
-const log: string[] = [];
-const note = (line: string) => {
-  log.push(line);
-  console.log(line);
-};
+const api = "127.0.0.1:3210";
+const owner = "127.0.0.1:8080";
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-const wanted: string[] = [];
-const client = new WebSocket("ws://127.0.0.1:3210/api/screen/capture", {
-  headers: { "X-OpenPiso-Mac": mac },
-} as unknown as string[]);
-let feeding: ReturnType<typeof setInterval> | undefined;
-client.onmessage = (event) => {
-  const state = String(event.data);
-  wanted.push(state);
-  note(`client told: ${state}`);
-  clearInterval(feeding);
-  if (state === "grid") feeding = setInterval(() => client.send(jpeg), 500);
+const started = Date.now();
+const events: string[] = [];
+const note = (line: string) => {
+  const stamped = `${((Date.now() - started) / 1000).toFixed(2)}s ${line}`;
+  events.push(stamped);
+  console.log(stamped);
 };
-await new Promise((resolve, reject) => {
-  client.onopen = resolve;
-  client.onerror = reject;
-});
-await sleep(300);
+
+// --- Stand-in Client: heartbeat-driven, like the real capture session.
+let heartbeatWanted = "";
+let capture: WebSocket | undefined;
+let feeding: ReturnType<typeof setInterval> | undefined;
+const socketTold: string[] = [];
+let captureOpens = 0;
+let captureCloses = 0;
+
+function openCapture() {
+  captureOpens += 1;
+  const socket = new WebSocket(`ws://${api}/api/screen/capture`, {
+    headers: { "X-OpenPiso-Mac": mac },
+  } as unknown as string[]);
+  capture = socket;
+  socket.onmessage = (event) => {
+    const tier = String(event.data);
+    socketTold.push(tier);
+    note(`capture socket told: ${tier}`);
+    clearInterval(feeding);
+    if (tier === "grid") feeding = setInterval(() => socket.send(jpeg), 500);
+    else socket.close();
+  };
+  socket.onclose = () => {
+    captureCloses += 1;
+    note("capture socket closed");
+    clearInterval(feeding);
+    if (capture === socket) capture = undefined;
+  };
+}
+
+let clientRunning = true;
+const clientLoop = (async () => {
+  while (clientRunning) {
+    const response = await fetch(`http://${api}/api/identity/heartbeat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenPiso-Mac": mac },
+      body: JSON.stringify({ hostname: "stand-in", client_version: "0.0.0" }),
+    });
+    const wanted = (await response.json()).screen_capture as string;
+    if (wanted !== heartbeatWanted) note(`heartbeat says: ${wanted}`);
+    heartbeatWanted = wanted;
+    if (wanted === "grid" && !capture) openCapture();
+    if (wanted === "off" && capture) capture.close();
+    await sleep(250);
+  }
+})();
+
+const until = async (label: string, condition: () => boolean, ms = 3000) => {
+  const deadline = Date.now() + ms;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await sleep(50);
+  }
+};
 
 if (hold > 0) {
   await sleep(hold * 1000);
   process.exit(0);
 }
 
+// --- Viewer.
 const openViewer = (origin: string) =>
-  new WebSocket("ws://127.0.0.1:8080/web-admin/screens/feed", {
+  new WebSocket(`ws://${owner}/web-admin/screens/feed`, {
     headers: { Cookie: cookie, Origin: origin },
   } as unknown as string[]);
+const opened = (socket: WebSocket) =>
+  new Promise<boolean>((resolve) => {
+    socket.onopen = () => resolve(true);
+    socket.onerror = () => resolve(false);
+  });
+
+await sleep(1000);
+const idleWanted = heartbeatWanted;
+const idleOpens = captureOpens;
 
 // A page on the same host at another port must be refused.
-const foreign = openViewer("http://127.0.0.1:5173");
-const foreignOpened = await new Promise<boolean>((resolve) => {
-  foreign.onopen = () => resolve(true);
-  foreign.onerror = () => resolve(false);
-});
+const foreignOpened = await opened(openViewer("http://127.0.0.1:5173"));
 note(`foreign-origin viewer opened: ${foreignOpened}`);
 
-const viewer = openViewer("http://127.0.0.1:8080");
-viewer.binaryType = "arraybuffer";
 const received: { pcId: string; bytes: number; at: number }[] = [];
-viewer.onmessage = (event) => {
-  const bytes = new Uint8Array(event.data as ArrayBuffer);
-  const pcId = new TextDecoder().decode(bytes.subarray(1, 1 + bytes[0]));
-  received.push({ pcId, bytes: bytes.length - 1 - bytes[0], at: Date.now() });
+const watch = async () => {
+  const viewer = openViewer(`http://${owner}`);
+  viewer.binaryType = "arraybuffer";
+  viewer.onmessage = (event) => {
+    const bytes = new Uint8Array(event.data as ArrayBuffer);
+    const pcId = new TextDecoder().decode(bytes.subarray(1, 1 + bytes[0]));
+    received.push({ pcId, bytes: bytes.length - 1 - bytes[0], at: Date.now() });
+  };
+  if (!(await opened(viewer))) throw new Error("viewer refused");
+  note("viewer open");
+  return viewer;
 };
-await new Promise((resolve, reject) => {
-  viewer.onopen = resolve;
-  viewer.onerror = reject;
-});
+
+const viewer = await watch();
+await until("heartbeat grid", () => heartbeatWanted === "grid");
 await sleep(3000);
 viewer.close();
-await sleep(500);
+note("viewer closed by the page");
+await until("heartbeat off", () => heartbeatWanted === "off");
+await until("capture closed", () => capture === undefined);
+const afterLeave = received.length;
+await sleep(1000);
+const framesAfterLeave = received.length - afterLeave;
 
-const span = received.length > 1 ? (received.at(-1)!.at - received[0].at) / 1000 : 0;
+// Watch again, then turn the switch off while watching.
+const second = await watch();
+let secondClosed = false;
+second.onclose = () => {
+  secondClosed = true;
+  note("viewer closed by the Admin");
+};
+await until("capture reopened", () => capture !== undefined && socketTold.at(-1) === "grid");
+const switched = await fetch(`http://${owner}/web-admin/screen-monitoring`, {
+  method: "PUT",
+  headers: {
+    "Content-Type": "application/json",
+    Cookie: cookie,
+    Origin: `http://${owner}`,
+    "X-CSRF-Token": csrf,
+  },
+  body: JSON.stringify({ enabled: false }),
+});
+note(`switch off: HTTP ${switched.status} ${await switched.text()}`);
+await until("viewer closed", () => secondClosed);
+await until("capture closed", () => capture === undefined);
+await until("heartbeat off", () => heartbeatWanted === "off");
+const refusedAfterOff = !(await opened(openViewer(`http://${owner}`)));
+
+clientRunning = false;
+await clientLoop;
+
 const result = {
-  wanted,
+  idle_heartbeat: idleWanted,
+  idle_capture_opens: idleOpens,
   foreign_origin_opened: foreignOpened,
+  socket_told: socketTold,
+  capture_opens: captureOpens,
+  capture_closes: captureCloses,
   frames_received: received.length,
+  frames_after_viewer_left: framesAfterLeave,
   frame_pc_ids: [...new Set(received.map((frame) => frame.pcId))],
   frame_bytes_match: received.every((frame) => frame.bytes === jpeg.length),
-  fps: span > 0 ? (received.length - 1) / span : 0,
+  first_watch_fps: afterLeave > 1 ? (afterLeave - 1) / ((received[afterLeave - 1].at - received[0].at) / 1000) : 0,
+  switch_off_status: switched.status,
+  viewer_closed_by_switch_off: secondClosed,
+  viewer_refused_after_off: refusedAfterOff,
+  final_heartbeat: heartbeatWanted,
+  events,
 };
-note(JSON.stringify(result));
 writeFileSync(`${outDir}/screen-feed.json`, JSON.stringify(result, null, 2));
-client.close();
+console.log(JSON.stringify({ ...result, events: undefined }));
 process.exit(0);

@@ -302,6 +302,7 @@ const fixtures: Record<string, (request: Request) => unknown> = {
   "GET /web-admin/notifications/unread-count": () => unreadCount,
   "GET /web-admin/notifications": () => alerts,
   "GET /web-admin/diagnostics-mode": () => diagnosticsMode,
+  "GET /web-admin/screen-monitoring": () => ({ enabled: false }),
   "GET /web-admin/update": () => appUpdate,
   "GET /web-admin/reports/overview": () => overview,
   "POST /web-admin/reports/summary": async (request) => {

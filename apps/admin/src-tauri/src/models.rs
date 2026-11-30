@@ -1566,6 +1566,8 @@ pub struct ClientPcResponse<'a> {
     #[serde(flatten)]
     pub pc: &'a Pc,
     pub attendance_supported: bool,
+    /// Screen Monitoring wanted capture state (ADR-0094).
+    pub screen_capture: crate::screen_monitoring::ScreenCapture,
 }
 
 #[derive(Debug, Serialize)]
@@ -1585,6 +1587,9 @@ pub struct HeartbeatResponse {
     /// deliberately not a "Heartbeat order".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic_request_nonce: Option<String>,
+    /// Screen Monitoring wanted capture state (ADR-0094), on every response
+    /// so a Client that missed an event stream update still learns it.
+    pub screen_capture: crate::screen_monitoring::ScreenCapture,
 }
 
 /// Body of `PUT /web-admin/settings`. The owner can change the shop name

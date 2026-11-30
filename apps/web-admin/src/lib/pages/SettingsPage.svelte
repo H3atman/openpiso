@@ -32,6 +32,9 @@
     diagnosticsModeError = "",
     onDiagnosticsModeChange,
     onRetryDiagnosticsMode,
+    // Screen Monitoring (ADR-0094), owned by the root shell like Diagnostics Mode.
+    screenMonitoring = null,
+    onScreenMonitoringChange,
   }: {
     section?: SettingsSection;
     bare?: boolean;
@@ -40,6 +43,8 @@
     diagnosticsModeError?: string;
     onDiagnosticsModeChange: (enabled: boolean) => void;
     onRetryDiagnosticsMode: () => void;
+    screenMonitoring?: boolean | null;
+    onScreenMonitoringChange: (enabled: boolean) => void;
   } = $props();
   let prefetchedEconomy = $state<EconomySettings | null>(null);
   const isMobile = new IsMobile();
@@ -148,6 +153,8 @@
       {diagnosticsModeError}
       onChange={onDiagnosticsModeChange}
       onRetry={onRetryDiagnosticsMode}
+      {screenMonitoring}
+      {onScreenMonitoringChange}
     />
 
   {:else if tab === "appearance"}

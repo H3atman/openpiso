@@ -964,6 +964,11 @@ export interface DiagnosticsMode {
   enabled: boolean;
 }
 
+/** Shop-wide Screen Monitoring switch (ADR-0094); off by default. */
+export interface ScreenMonitoring {
+  enabled: boolean;
+}
+
 // ---------------------------------------------------------------------------
 // Host diagnostics (ADR-0082)
 // ---------------------------------------------------------------------------

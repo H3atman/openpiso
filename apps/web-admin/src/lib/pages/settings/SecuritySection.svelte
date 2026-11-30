@@ -19,6 +19,8 @@
     diagnosticsModeError = "",
     onChange,
     onRetry,
+    screenMonitoring = null,
+    onScreenMonitoringChange,
   }: {
     diagnosticsMode?: boolean | null;
     diagnosticsModeError?: string;
@@ -26,7 +28,30 @@
     // of the value, so a caller that omits this would show a stale switch.
     onChange: (enabled: boolean) => void;
     onRetry: () => void;
+    screenMonitoring?: boolean | null;
+    onScreenMonitoringChange: (enabled: boolean) => void;
   } = $props();
+
+  // Shop-wide Screen Monitoring (ADR-0094): off by default, audited; turning
+  // it off ends every Screen Feed at once.
+  let pendingScreens = $state<boolean | null>(null);
+  let screensBusy = $state(false);
+  const screensEnabled = $derived(pendingScreens ?? screenMonitoring);
+
+  async function toggleScreenMonitoring(value: boolean) {
+    if (screensBusy || screensEnabled === null) return;
+    pendingScreens = value;
+    screensBusy = true;
+    try {
+      onScreenMonitoringChange((await api.setScreenMonitoring(value)).enabled);
+      reportActionSuccess("save", "Screen Monitoring");
+    } catch (caught) {
+      reportActionFailure("save", "Screen Monitoring", caught);
+    } finally {
+      pendingScreens = null;
+      screensBusy = false;
+    }
+  }
 
   // Shown only while a write is in flight, so the switch reflects the
   // decision at once and falls back to the shared value either way.
@@ -138,6 +163,32 @@
       />
     {:else}
       <p class="text-sm text-muted-foreground">Loading Diagnostics Mode…</p>
+    {/if}
+  </SettingsCard>
+
+  <SettingsCard
+    title="Screen Monitoring"
+    description="View-only pictures of what each PC shows, captured only while you have the Screens page open. Nothing is stored. Changes are recorded in the Audit Log; watching is not."
+  >
+    {#if screensEnabled !== null}
+      <ToggleRow
+        id="screen-monitoring"
+        label="Allow the Screens page"
+        status={screensEnabled ? "On" : "Off"}
+      >
+        {#snippet description()}
+          PCs show no indicator while watched, so consider posting a notice in the shop.
+        {/snippet}
+        <Switch
+          id="screen-monitoring"
+          aria-describedby="screen-monitoring-description"
+          checked={screensEnabled}
+          onCheckedChange={(value) => toggleScreenMonitoring(value === true)}
+          disabled={screensBusy}
+        />
+      </ToggleRow>
+    {:else}
+      <p class="text-sm text-muted-foreground">Loading Screen Monitoring…</p>
     {/if}
   </SettingsCard>
 

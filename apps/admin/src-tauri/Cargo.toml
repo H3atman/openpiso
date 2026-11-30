@@ -70,6 +70,8 @@ tokio = { workspace = true, features = ["test-util"] }
 bytes = "1"
 http-body-util = "0.1"
 reqwest.workspace = true
+# Stand-in Client and viewer sockets for the Screen Monitoring tests.
+tokio-tungstenite = "0.29"
 
 [lints]
 workspace = true
