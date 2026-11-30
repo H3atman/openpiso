@@ -274,10 +274,14 @@ pub struct Pc {
     /// Whether that version differs from this Admin's. A differing PC stays
     /// rentable; this is a mark for the Owner, never a gate.
     pub client_version_differs: bool,
+    /// Whether this PC's Guard reported that its last Client Update to this
+    /// Admin's version failed. Shown only while the version still differs.
+    pub client_update_failed: bool,
 }
 
 /// One `pcs` row as the PC reads select it: id, name, status,
-/// remaining_seconds, last_seen_at, clock_difference_ms, client_version.
+/// remaining_seconds, last_seen_at, clock_difference_ms, client_version,
+/// client_update_failed_version.
 pub type PcRow = (
     String,
     String,
@@ -285,6 +289,7 @@ pub type PcRow = (
     i64,
     Option<String>,
     Option<i64>,
+    Option<String>,
     Option<String>,
 );
 
@@ -334,6 +339,8 @@ impl From<PcRow> for Pc {
             .6
             .as_deref()
             .is_some_and(|version| version != env!("CARGO_PKG_VERSION"));
+        let client_update_failed =
+            client_version_differs && value.7.as_deref() == Some(env!("CARGO_PKG_VERSION"));
         Self {
             id: value.0,
             name: value.1,
@@ -349,6 +356,7 @@ impl From<PcRow> for Pc {
             clock_difference_ms: value.5,
             client_version: value.6,
             client_version_differs,
+            client_update_failed,
         }
     }
 }
@@ -1118,6 +1126,11 @@ pub struct GuardStateInput {
     /// PC identity comes from the MAC header, never from here.
     #[serde(default)]
     pub forwarded: Option<GuardForwardedLines>,
+    /// The version at which the Guard's last Client Update failed or left
+    /// the Client on another version (ADR-0094). Absent once the Client
+    /// reaches the version it was named, and from Guards older than this field.
+    #[serde(default)]
+    pub client_update_failed_version: Option<String>,
 }
 
 /// The wire form of the batch one Guard Poll carries. The body carries only

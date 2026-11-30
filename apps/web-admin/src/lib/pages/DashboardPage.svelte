@@ -494,6 +494,17 @@
                             Client differs from Admin
                           </Badge>
                         {/if}
+                        {#if pc.client_update_failed}
+                          <!-- The Guard's report, gated by the Admin (ADR-0094). -->
+                          <Badge
+                            variant="outline"
+                            class="border-red-200 bg-red-50 text-red-900 dark:border-red-900 dark:bg-red-950 dark:text-red-100"
+                            data-testid="client-update-failed-{pc.id}"
+                          >
+                            <TriangleAlertIcon aria-hidden="true" />
+                            Last Client Update failed
+                          </Badge>
+                        {/if}
                         {#if clockDrift !== null}
                           <div class="flex basis-full items-center gap-1.5 text-xs text-amber-700 dark:text-amber-300">
                             <ClockAlertIcon class="size-3.5 shrink-0" aria-hidden="true" />

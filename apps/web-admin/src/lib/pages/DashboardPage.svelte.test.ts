@@ -46,6 +46,7 @@ const dashboard: DashboardSnapshot = {
       clock_difference_ms: 61_000,
       client_version: null,
       client_version_differs: false,
+      client_update_failed: false,
     },
     {
       id: "pc-02",
@@ -61,6 +62,7 @@ const dashboard: DashboardSnapshot = {
       clock_difference_ms: 60_000,
       client_version: null,
       client_version_differs: false,
+      client_update_failed: false,
     },
   ],
   recent_transactions: [],

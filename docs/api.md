@@ -1046,6 +1046,11 @@ this version is reported and differs from the Admin's own (ADR-0094). The mark
 is for the Owner only; such a PC stays rentable. Web Admin shows both and
 computes neither.
 
+Each PC also includes `client_update_failed`: true when this PC's Guard last
+reported (`client_update_failed_version` on the Guard Poll) that its Client
+Update to the Admin's own version failed or left the Client on another
+version, and only while `client_version_differs` is true.
+
 `GET /api/pcs/:id`
 
 Returns one PC or `404` when the ID is unknown. Owner/web-admin only —
@@ -1312,6 +1317,12 @@ Request body:
   batch, so Admin may append the same lines twice. A poll without
   `forwarded` behaves exactly as it did before the widening, including
   "stay on" for an unknown MAC.
+- `client_update_failed_version` — optional (ADR-0094): the version the Guard
+  was named and its last Client Update failed to bring the Client to. Absent
+  when there is no such failure, including once the Client reaches the named
+  version. Admin stores it for a registered PC (a poll without it clears it)
+  and derives the `Pc` JSON's `client_update_failed` from it; it never changes
+  the answer.
 
 Response:
 
