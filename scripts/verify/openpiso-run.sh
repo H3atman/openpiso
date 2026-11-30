@@ -317,6 +317,9 @@ EOS
 
 if [[ -n $clock ]]; then echo "$clock" >"$run_dir/clock"; fi
 export OPENPISO_RUN_DIR="$run_dir" OPENPISO_BINARY="$binary" OPENPISO_FAKETIME_LIB="$faketime"
+# The Admin's Client Update payload folder: per run, empty, never the one
+# beside the shared debug binary.
+export OPENPISO_CLIENT_PAYLOAD_DIR="$run_dir/client-update"
 set +e
 unshare --user --map-root-user --net --mount --pid --fork --kill-child --mount-proc \
   bash -c "$inner" openpiso-run "$@"
