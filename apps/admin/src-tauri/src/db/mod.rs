@@ -145,6 +145,8 @@ pub async fn begin_immediate(pool: &SqlitePool) -> AppResult<Transaction<'static
 }
 
 /// Every migration, in order. Released entries are never edited.
+/// `scripts/prepare-release.ts` (`deriveSchemaVersion`) parses this table with a
+/// regex to stamp the release schema version; keep its shape, or update both.
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/0001_initial.sql")),
     (2, include_str!("../../migrations/0002_accounts_audit.sql")),
