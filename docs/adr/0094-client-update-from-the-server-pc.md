@@ -44,9 +44,14 @@ boot.
   releases and cannot introduce code.
 - **Update Cover:** before stopping the Client, the Guard starts a plain Win32
   full-screen topmost window in the customer's session, from a copy of its own
-  binary outside the install directory. It covers every display including the
+  binary that the installer does not replace. It covers every display including the
   taskbar, shows one fixed line, and closes when the new Fullscreen Lock is up
   or after 2 minutes.
+- **Staging:** the installer, the cover copy, the attempt record and the
+  "new Client is up" marker live in `update` inside the install directory. It
+  inherits the install directory's ACL, so only SYSTEM and administrators can
+  write there, and the Guard runs exactly the installer bytes it verified.
+  Whoever can write there can already replace the Guard itself.
 - **Failure:** the PC keeps its current Client, stays rentable, reports the
   failure, and tries again at the next boot or idle period. No retry loop.
 - **Always on, shop-wide:** no setting, no staging, no per-PC trigger; all idle

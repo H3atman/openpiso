@@ -22,7 +22,10 @@
 # version (signature removed) once the Guard has downloaded it, and checks the
 # Guard stands down without touching the Client; it then restores the
 # signature and watches the Guard replace itself and the Client,
-# and keeps a timeline and the Guard's log lines in -OutDir as evidence.
+# and keeps a timeline and the Guard's log lines in -OutDir as evidence. A
+# throwaway standard (non-admin) local user then tries, before and after the
+# update, every way to plant, replace or modify a file in the staging folder
+# the Guard runs the installer from; each attempt must be denied.
 
 param(
     [Parameter(Mandatory = $true)]
@@ -41,6 +44,10 @@ $clientExe = "$env:ProgramFiles\OpenPiso Client\openpiso-client.exe"
 $guardService = "OpenPisoClientGuard"
 $guardExe = "$env:ProgramFiles\OpenPiso Client\resources\client-guard.exe"
 $guardLogDir = "$env:ProgramData\OpenPiso\logs"
+$installDir = "$env:ProgramFiles\OpenPiso Client"
+$stagingDir = Join-Path $installDir "update"
+$smokeUser = "openpiso-smoke"
+$smokeUserCreated = $false
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 $updateLeg = [bool]($UpdateKey -and $OlderClientDir)
 $payloadRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
@@ -87,6 +94,86 @@ function Find-InstallerIn([string]$Dir) {
 
 function Find-Installer([string]$SubDir) {
     return Find-InstallerIn (Join-Path $InstallerDir $SubDir)
+}
+
+# LogonUser for the standard-user probes; the token is impersonated in-process.
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+namespace OpenPisoSmoke {
+    public static class Logon {
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern bool LogonUser(string user, string domain, string password, int logonType, int provider, out IntPtr token);
+    }
+}
+"@
+
+# As the standard user $UserName (an interactive logon token, impersonated),
+# tries every way to put bytes into the staging folder: create a file, create
+# or open the `client-up` marker, create a folder, and modify, delete or rename
+# each file already there. Also tries to create a folder in the install
+# directory, which is how a user would pre-plant the staging folder itself.
+# Returns the attempts; a `control` write into $ControlDir proves the token works.
+function Test-StandardUserWrites([string]$UserName, [string]$Password, [string]$ControlDir, [string]$Tag) {
+    # Interactive logon (2) where the account may log on locally, as on a
+    # shop PC; network logon (3) otherwise. Both carry the Users group.
+    $token = [IntPtr]::Zero
+    $logonType = 2
+    if (-not [OpenPisoSmoke.Logon]::LogonUser($UserName, ".", $Password, $logonType, 0, [ref]$token)) {
+        $logonType = 3
+        if (-not [OpenPisoSmoke.Logon]::LogonUser($UserName, ".", $Password, $logonType, 0, [ref]$token)) {
+            throw "LogonUser($UserName) failed with Win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+        }
+    }
+    $identity = [Security.Principal.WindowsIdentity]::new($token)
+    $probe = [ordered]@{
+        user = $identity.Name
+        logon_type = $logonType
+        is_admin = [bool]($identity.Groups | Where-Object { $_.Value -eq "S-1-5-32-544" })
+    }
+    $attempts = New-Object System.Collections.ArrayList
+    [void]$attempts.Add([ordered]@{ name = "control"; kind = "write"; path = (Join-Path $ControlDir "$Tag.txt"); expect = "allowed" })
+    [void]$attempts.Add([ordered]@{ name = "create_file"; kind = "write"; path = (Join-Path $stagingDir "probe-$Tag.txt"); expect = "denied" })
+    [void]$attempts.Add([ordered]@{ name = "create_marker"; kind = "open"; path = (Join-Path $stagingDir "client-up"); expect = "denied" })
+    [void]$attempts.Add([ordered]@{ name = "create_folder"; kind = "mkdir"; path = (Join-Path $stagingDir "probe-$Tag"); expect = "denied" })
+    [void]$attempts.Add([ordered]@{ name = "preplant_staging_folder"; kind = "mkdir"; path = (Join-Path $installDir "update-probe-$Tag"); expect = "denied" })
+    foreach ($file in @(Get-ChildItem -Path $stagingDir -File | ForEach-Object FullName)) {
+        foreach ($kind in @("open", "delete", "rename")) {
+            [void]$attempts.Add([ordered]@{ name = "$kind $(Split-Path $file -Leaf)"; kind = $kind; path = $file; expect = "denied" })
+        }
+    }
+    try {
+        [Security.Principal.WindowsIdentity]::RunImpersonated($identity.AccessToken, [Action]{
+                foreach ($attempt in $attempts) {
+                    try {
+                        switch ($attempt.kind) {
+                            "write" { [IO.File]::WriteAllText($attempt.path, "standard user probe") }
+                            "open" { [IO.File]::Open($attempt.path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write).Dispose() }
+                            "mkdir" { [void][IO.Directory]::CreateDirectory($attempt.path) }
+                            "delete" { [IO.File]::Delete($attempt.path) }
+                            "rename" { [IO.File]::Move($attempt.path, "$($attempt.path).moved") }
+                        }
+                        $attempt.outcome = "allowed"
+                    } catch {
+                        $cause = $_.Exception.GetBaseException()
+                        if ($cause -is [UnauthorizedAccessException]) { $attempt.outcome = "denied" } else { $attempt.outcome = "error: $($cause.Message)" }
+                    }
+                }
+            }.GetNewClosure())
+    } finally {
+        $identity.Dispose()
+    }
+    $probe.attempts = $attempts
+    return $probe
+}
+
+# Records the checks for one Test-StandardUserWrites run.
+function Add-StandardUserChecks($Probe, [string]$Tag) {
+    $control = $Probe.attempts | Where-Object { $_.name -eq "control" }
+    Add-Check "standard_user_${Tag}_token" (-not $Probe.is_admin -and $control.outcome -eq "allowed") "$($Probe.user) (logon type $($Probe.logon_type)): admin $($Probe.is_admin), control write $($control.outcome)"
+    $notDenied = @($Probe.attempts | Where-Object { $_.expect -eq "denied" -and $_.outcome -ne "denied" } | ForEach-Object { "$($_.name) -> $($_.outcome)" })
+    $count = @($Probe.attempts | Where-Object { $_.expect -eq "denied" }).Count
+    Add-Check "standard_user_${Tag}_denied" ($notDenied.Count -eq 0) "$count write attempts on $stagingDir; not denied: $($notDenied -join '; ')"
 }
 
 # Every Guard log line, oldest first, as text (the logs are JSON lines).
@@ -216,6 +303,25 @@ try {
         } 120 2
         Add-Check "update_endpoint_reported" ([bool]$endpointReported) "Guard log has 'Client reported its Admin endpoint' within 120 s"
 
+        # A throwaway standard user (Users group only). The password stays in
+        # memory and the account is deleted in `finally`.
+        $alphabet = [char[]]((48..57) + (65..90) + (97..122))
+        $smokePassword = "Op1!" + -join ($alphabet | Get-Random -Count 10)
+        net user $smokeUser $smokePassword /add | Out-Null
+        Add-Check "standard_user_created" ($LASTEXITCODE -eq 0) "net user $smokeUser /add exit $LASTEXITCODE"
+        $script:smokeUserCreated = $true
+        $controlDir = Join-Path $payloadRoot "openpiso-standard-user-control"
+        New-Item -ItemType Directory -Path $controlDir -Force | Out-Null
+        icacls $controlDir /grant "${smokeUser}:(OI)(CI)M" | Out-Null
+
+        # Before the first update: the Guard has made the staging folder (it
+        # writes the marker there on Client connect), and a standard user can
+        # neither plant a file in it nor create it themselves.
+        Add-Check "staging_dir_exists" (Test-Path $stagingDir -PathType Container) $stagingDir
+        $updateEvidence.staging_acl_before = (Get-Acl -Path $stagingDir).Sddl
+        $updateEvidence.standard_user_before = Test-StandardUserWrites $smokeUser $smokePassword $controlDir "before"
+        Add-StandardUserChecks $updateEvidence.standard_user_before "before"
+
         # The Admin serves the current Client, signed with the throwaway key.
         $payloadInstaller = Join-Path $payloadDir "client-setup.exe"
         Copy-Item -Path $clientInstaller.FullName -Destination $payloadInstaller -Force
@@ -234,7 +340,7 @@ try {
         # running, the cover closes, and no attempt is recorded. No hold
         # starts either: the upgrade below runs on a later poll, not 10 minutes on.
         $signaturePath = "$payloadInstaller.sig"
-        $attemptRecord = Join-Path $env:ProgramData "OpenPiso\update\attempt.json"
+        $attemptRecord = Join-Path $stagingDir "attempt.json"
         $clientPidsBefore = @(Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue | ForEach-Object { $_.Id } | Sort-Object)
         $downloaded = $false
         while (-not $downloaded -and (Get-Date) -lt $deadline) {
@@ -264,11 +370,17 @@ try {
         $coverSeen = $false
         $coverWithGuardDown = $false
         $guardDownSeen = $false
+        $installerPaths = @{}
+        $coverPaths = @{}
         $finished = $false
         while ((Get-Date) -lt $deadline) {
             $guardStatus = "$((Get-Service -Name $guardService -ErrorAction SilentlyContinue).Status)"
-            $cover = [bool](Get-Process -Name "openpiso-update-cover" -ErrorAction SilentlyContinue)
-            $installerRunning = [bool](Get-Process -Name "openpiso-client-update-setup" -ErrorAction SilentlyContinue)
+            $coverProcs = @(Get-Process -Name "openpiso-update-cover" -ErrorAction SilentlyContinue)
+            $installerProcs = @(Get-Process -Name "openpiso-client-update-setup" -ErrorAction SilentlyContinue)
+            $cover = $coverProcs.Count -gt 0
+            $installerRunning = $installerProcs.Count -gt 0
+            foreach ($proc in $coverProcs) { if ($proc.Path) { $coverPaths[$proc.Path] = $true } }
+            foreach ($proc in $installerProcs) { if ($proc.Path) { $installerPaths[$proc.Path] = $true } }
             $clientUp = [bool](Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue)
             [void]$timeline.Add([pscustomobject]@{
                 seconds = [math]::Round(((Get-Date) - $triggeredAt).TotalSeconds, 1)
@@ -301,6 +413,13 @@ try {
         $updateEvidence.guard_stop_observed = $guardDownSeen
         $updateEvidence.cover_up_while_guard_down = $coverWithGuardDown
         $updateEvidence.seconds_to_finish = [math]::Round(((Get-Date) - $triggeredAt).TotalSeconds, 1)
+        $stagedInstaller = Join-Path $stagingDir "openpiso-client-update-setup.exe"
+        $stagedCover = Join-Path $stagingDir "openpiso-update-cover.exe"
+        $updateEvidence.installer_paths = @($installerPaths.Keys)
+        $updateEvidence.cover_paths = @($coverPaths.Keys)
+        $updateEvidence.payload_sha256 = (Get-FileHash -Path $payloadInstaller -Algorithm SHA256).Hash
+        $updateEvidence.staged_installer_sha256 = (Get-FileHash -Path $stagedInstaller -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
+        $updateEvidence.staging_acl_after = (Get-Acl -Path $stagingDir).Sddl
         $script:updateReport = $updateEvidence
 
         Add-Check "update_cover_seen" $coverSeen "openpiso-update-cover process observed"
@@ -316,6 +435,16 @@ try {
         }
         Add-Check "update_no_tamper_kill" (-not ($updateLines | Where-Object { $_ -match "Tamper Kill detected" })) "no Tamper Kill in the Guard log during the update"
         Add-Check "update_new_guard_started" (@($updateLines | Where-Object { $_ -match "Client Guard starting" }).Count -ge 1) "a Guard started after the installer ran"
+
+        # The installer and cover ran from the staging folder, and the staged
+        # installer is byte for byte the signed payload the Admin served.
+        Add-Check "update_installer_ran_from_staging" ($installerPaths.Count -ge 1 -and @($installerPaths.Keys | Where-Object { $_ -ne $stagedInstaller }).Count -eq 0) "installer image(s): $($installerPaths.Keys -join ', ')"
+        Add-Check "update_cover_ran_from_staging" ($coverPaths.Count -ge 1 -and @($coverPaths.Keys | Where-Object { $_ -ne $stagedCover }).Count -eq 0) "cover image(s): $($coverPaths.Keys -join ', ')"
+        Add-Check "update_staged_installer_is_payload" ($updateEvidence.staged_installer_sha256 -eq $updateEvidence.payload_sha256) "staged $($updateEvidence.staged_installer_sha256), payload $($updateEvidence.payload_sha256)"
+
+        # After the update every staged file exists; none can be touched.
+        $updateEvidence.standard_user_after = Test-StandardUserWrites $smokeUser $smokePassword $controlDir "after"
+        Add-StandardUserChecks $updateEvidence.standard_user_after "after"
     }
 } catch {
     # A failed check already recorded itself; anything else is a script error.
@@ -330,6 +459,7 @@ try {
     try { sc.exe config $guardService start= disabled | Out-Null } catch {}
     Get-Process -Name "openpiso-client", "openpiso-admin", "openpiso-update-cover", "openpiso-client-update-setup" -ErrorAction SilentlyContinue |
         Stop-Process -Force -ErrorAction SilentlyContinue
+    if ($smokeUserCreated) { try { net user $smokeUser /delete | Out-Null } catch {} }
 
     $report = [ordered]@{
         ok = -not $failed
@@ -340,7 +470,7 @@ try {
         client_update = $updateReport
     }
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
-    $report | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $OutDir "installer-smoke.json") -Encoding UTF8
+    $report | ConvertTo-Json -Depth 7 | Set-Content -Path (Join-Path $OutDir "installer-smoke.json") -Encoding UTF8
 }
 
 if ($failed) { exit 1 }
