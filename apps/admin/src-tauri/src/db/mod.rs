@@ -40,7 +40,7 @@ use tracing::warn;
 
 use crate::{
     errors::{AppError, AppResult},
-    models::{DashboardPcMonitoring, DashboardSnapshot, Pc},
+    models::{DashboardPcMonitoring, DashboardSnapshot, Pc, PcRow},
 };
 
 pub use account_sessions::{
@@ -103,7 +103,7 @@ pub use voucher_batches::{
 };
 pub use vouchers::{create_voucher, redeem_voucher, void_voucher, vouchers};
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 64;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 65;
 
 pub async fn connect(database_path: &Path, backup_directory: &Path) -> AppResult<SqlitePool> {
     let options = SqliteConnectOptions::new()
@@ -371,6 +371,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         64,
         include_str!("../../migrations/0064_reseller_collections.sql"),
     ),
+    (
+        65,
+        include_str!("../../migrations/0065_pc_client_version.sql"),
+    ),
 ];
 
 pub(crate) async fn run_migrations(pool: &SqlitePool, backup_directory: &Path) -> AppResult<()> {
@@ -613,17 +617,16 @@ pub async fn dashboard(pool: &SqlitePool) -> AppResult<DashboardSnapshot> {
     let shop_name = settings::shop_name(pool).await?;
     let shutdown_grace = settings::shutdown_grace_seconds(pool).await?;
 
-    let mut pcs: Vec<Pc> =
-        sqlx::query_as::<_, (String, String, String, i64, Option<String>, Option<i64>)>(
-            "SELECT id, name, status, remaining_seconds, last_seen_at,
-                clock_difference_ms
+    let mut pcs: Vec<Pc> = sqlx::query_as::<_, PcRow>(
+        "SELECT id, name, status, remaining_seconds, last_seen_at,
+                clock_difference_ms, client_version
          FROM pcs ORDER BY name",
-        )
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .map(Pc::from)
-        .collect();
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(Pc::from)
+    .collect();
     settings::apply_shutdown_grace(&mut pcs, shutdown_grace);
 
     let recent_transactions = transactions(pool, 10).await?;
