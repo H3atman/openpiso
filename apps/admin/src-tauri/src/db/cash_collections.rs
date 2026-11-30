@@ -1,18 +1,21 @@
 //! Cash Collection (ADR-0091): the owner records emptying the coin box or
-//! taking the counter's voucher cash. It is custody only; it never moves a
-//! sales or revenue figure.
+//! taking the counter's voucher cash, or a payment from a Reseller (a Reseller
+//! Collection, ADR-0093). It is custody only; it never moves a sales or
+//! revenue figure.
 //!
 //! Uncollected(kind) = all-time sales of the kind minus the sum of that kind's
-//! collections. There is deliberately no timestamp cut-off: audit timestamps
-//! are second-precision, so a coin can share a second with a collection.
+//! collections. Voucher Cash also leaves out every Reseller's sales: that cash
+//! is held by the Reseller, not at the counter (ADR-0093). There is
+//! deliberately no timestamp cut-off: audit timestamps are second-precision,
+//! so a coin can share a second with a collection.
 
 use openpiso_core::{
     audit::{AuditActor, AuditOutcome},
     report::CashCollectionKind,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use crate::{
@@ -21,11 +24,51 @@ use crate::{
     reports,
 };
 
+use super::resellers;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CashCollection {
     pub kind: CashCollectionKind,
     pub amount_cents: i64,
     pub collected_at: String,
+    /// Set only on a Reseller Collection.
+    pub reseller_id: Option<String>,
+    pub note: Option<String>,
+}
+
+/// Body of a collect request. Coin box and voucher cash carry the kind only
+/// and the server computes the amount (ADR-0091); a Reseller Collection also
+/// carries the Reseller, the amount the owner typed and an optional note.
+///
+/// Each other field is `None` when absent and `Some(None)` when sent as
+/// `null`, so the kind-only rule can refuse a field by its presence.
+#[derive(Debug, Deserialize)]
+pub struct CollectCashInput {
+    pub kind: CashCollectionKind,
+    #[serde(default, deserialize_with = "present")]
+    pub reseller_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    pub amount_cents: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "present")]
+    pub note: Option<Option<String>>,
+}
+
+/// Marks a field that is in the body, `null` included.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer).map(Some)
+}
+
+/// One row of a Reseller's collection history.
+#[derive(Debug, Clone, Serialize)]
+pub struct ResellerCollection {
+    pub id: String,
+    pub amount_cents: i64,
+    pub collected_at: String,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -45,13 +88,23 @@ pub struct LastCollection {
 pub struct CashOnHand {
     pub coin_box: CashOnHandKind,
     pub voucher_cash: CashOnHandKind,
+    pub resellers: ResellersOnHand,
+}
+
+/// What all Resellers owe together. Collected per Reseller, not here.
+#[derive(Debug, Clone, Serialize)]
+pub struct ResellersOnHand {
+    pub uncollected_cents: i64,
 }
 
 async fn uncollected_cents(
     conn: &mut SqliteConnection,
     kind: CashCollectionKind,
 ) -> AppResult<i64> {
-    let sales = reports::sales_total_cents(&mut *conn, kind.sales_kind()).await?;
+    let mut sales = reports::sales_total_cents(&mut *conn, kind.sales_kind()).await?;
+    if kind == CashCollectionKind::VoucherCash {
+        sales -= resellers::all_reseller_sales_cents(&mut *conn).await?;
+    }
     let collected: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(amount_cents), 0) FROM cash_collections WHERE kind = ?",
     )
@@ -84,21 +137,51 @@ async fn cash_on_hand_kind(
 
 /// The Cash on hand panel's read. Independent of any report range.
 pub async fn cash_on_hand(pool: &SqlitePool) -> AppResult<CashOnHand> {
-    // One read transaction: both kinds' sales and collections share a snapshot.
+    // One read transaction: every figure shares a snapshot.
     let mut tx = pool.begin().await?;
     let coin_box = cash_on_hand_kind(&mut tx, CashCollectionKind::CoinBox).await?;
     let voucher_cash = cash_on_hand_kind(&mut tx, CashCollectionKind::VoucherCash).await?;
+    let resellers = ResellersOnHand {
+        uncollected_cents: resellers::total_uncollected_cents(&mut tx).await?.max(0),
+    };
     tx.commit().await?;
     Ok(CashOnHand {
         coin_box,
         voucher_cash,
+        resellers,
     })
 }
 
-/// Records everything of `kind` not yet collected. The amount is computed here,
-/// inside the same `BEGIN IMMEDIATE` transaction that inserts the row, so two
-/// racing calls cannot both record the same cash. Refused at ₱0.
-pub async fn collect_cash(
+/// Records a Cash Collection. Refuses a coin box or voucher cash request that
+/// carries an amount, a Reseller or a note, even as `null`, and a Reseller
+/// Collection missing its Reseller or amount.
+pub async fn collect_cash(pool: &SqlitePool, input: CollectCashInput) -> AppResult<CashCollection> {
+    match (
+        input.kind,
+        input.reseller_id,
+        input.amount_cents,
+        input.note,
+    ) {
+        (CashCollectionKind::Reseller, Some(Some(reseller_id)), Some(Some(amount_cents)), note) => {
+            let note = resellers::clean_note(note.flatten().as_deref())?;
+            collect_from_reseller(pool, reseller_id, amount_cents, note).await
+        }
+        (CashCollectionKind::Reseller, ..) => Err(AppError::InvalidInput(
+            "a Reseller Collection needs a Reseller and an amount".to_owned(),
+        )),
+        (kind, None, None, None) => collect_everything(pool, kind).await,
+        (kind, ..) => Err(AppError::InvalidInput(format!(
+            "a {} collection carries only its kind",
+            kind.as_str()
+        ))),
+    }
+}
+
+/// Records everything of `kind` (coin box or voucher cash) not yet collected.
+/// The amount is computed here, inside the same `BEGIN IMMEDIATE` transaction
+/// that inserts the row, so two racing calls cannot both record the same
+/// cash. Refused at ₱0.
+async fn collect_everything(
     pool: &SqlitePool,
     kind: CashCollectionKind,
 ) -> AppResult<CashCollection> {
@@ -109,22 +192,89 @@ pub async fn collect_cash(
             "there is no uncollected cash to collect".to_owned(),
         ));
     }
-    let collected_at: String = sqlx::query_scalar(
-        "INSERT INTO cash_collections (id, kind, amount_cents) VALUES (?, ?, ?)
-         RETURNING collected_at",
+    record_collection(
+        tx,
+        CashCollection {
+            kind,
+            amount_cents,
+            collected_at: String::new(),
+            reseller_id: None,
+            note: None,
+        },
+        format!("Collected {} cash", kind.as_str()),
+    )
+    .await
+}
+
+/// Records a payment of `amount_cents` from a Reseller, archived or not. The
+/// cap is that Reseller's Reseller Uncollected, read in the same
+/// `BEGIN IMMEDIATE` transaction that inserts the row, so payments sent at once
+/// can never record more than is owed together.
+async fn collect_from_reseller(
+    pool: &SqlitePool,
+    reseller_id: String,
+    amount_cents: i64,
+    note: Option<String>,
+) -> AppResult<CashCollection> {
+    let mut tx = super::begin_immediate(pool).await?;
+    let reseller = resellers::reseller_by_id(&mut tx, &reseller_id).await?;
+    if amount_cents <= 0 {
+        return Err(AppError::Conflict(
+            "a Reseller Collection must be more than ₱0".to_owned(),
+        ));
+    }
+    if amount_cents > reseller.uncollected_cents {
+        return Err(AppError::Conflict(format!(
+            "{} owes {} cents; a payment cannot exceed it",
+            reseller.name, reseller.uncollected_cents
+        )));
+    }
+    record_collection(
+        tx,
+        CashCollection {
+            kind: CashCollectionKind::Reseller,
+            amount_cents,
+            collected_at: String::new(),
+            reseller_id: Some(reseller_id),
+            note,
+        },
+        format!("Collected a payment from Reseller {}", reseller.name),
+    )
+    .await
+}
+
+/// Appends the validated `collection` (its `collected_at` is set by the
+/// database) and its `cash_collected` audit event, then commits `tx`.
+async fn record_collection(
+    mut tx: Transaction<'static, Sqlite>,
+    mut collection: CashCollection,
+    summary: String,
+) -> AppResult<CashCollection> {
+    let kind = collection.kind.as_str();
+    collection.collected_at = sqlx::query_scalar(
+        "INSERT INTO cash_collections (id, kind, amount_cents, reseller_id, note)
+         VALUES (?, ?, ?, ?, ?) RETURNING collected_at",
     )
     .bind(Uuid::new_v4().to_string())
-    .bind(kind.as_str())
-    .bind(amount_cents)
+    .bind(kind)
+    .bind(collection.amount_cents)
+    .bind(&collection.reseller_id)
+    .bind(&collection.note)
     .fetch_one(&mut *tx)
     .await?;
+    let metadata = match &collection.reseller_id {
+        Some(reseller_id) => {
+            json!({ "kind": kind, "reseller_id": reseller_id, "note": collection.note })
+        }
+        None => json!({ "kind": kind }),
+    };
     // Non-cash on purpose: the collection moves custody, not revenue.
     audit::append(
         &mut tx,
         NewAuditEvent {
-            amount_cents: Some(amount_cents),
-            summary: format!("Collected {} cash", kind.as_str()),
-            metadata: json!({ "kind": kind.as_str() }),
+            amount_cents: Some(collection.amount_cents),
+            summary,
+            metadata,
             ..NewAuditEvent::simple(
                 "cash_collected",
                 AuditOutcome::Success,
@@ -135,9 +285,33 @@ pub async fn collect_cash(
     )
     .await?;
     tx.commit().await?;
-    Ok(CashCollection {
-        kind,
-        amount_cents,
-        collected_at,
-    })
+    Ok(collection)
+}
+
+/// One Reseller's collections, newest first.
+pub async fn reseller_collections(
+    pool: &SqlitePool,
+    reseller_id: &str,
+) -> AppResult<Vec<ResellerCollection>> {
+    let mut tx = pool.begin().await?;
+    resellers::reseller_by_id(&mut tx, reseller_id).await?;
+    let rows = sqlx::query_as::<_, (String, i64, String, Option<String>)>(
+        "SELECT id, amount_cents, collected_at, note FROM cash_collections
+         WHERE reseller_id = ? ORDER BY collected_at DESC, rowid DESC",
+    )
+    .bind(reseller_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, amount_cents, collected_at, note)| ResellerCollection {
+                id,
+                amount_cents,
+                collected_at,
+                note,
+            },
+        )
+        .collect())
 }

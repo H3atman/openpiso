@@ -9,18 +9,22 @@
   import ConfirmDialog from "./ConfirmDialog.svelte";
 
   /**
-   * Cash on hand (ADR-0091): per kind, what should still be in the coin box or
-   * at the counter. Independent of the report range. Collect is custody only
-   * and never changes a sales figure; the Admin fixes the amount on confirm.
+   * Cash on hand (ADR-0091, ADR-0093): per kind, what should still be in the
+   * coin box or at the counter, plus what Resellers owe. Independent of the
+   * report range. Collect is custody only and never changes a sales figure;
+   * the Admin fixes the amount on confirm. Resellers are collected per
+   * Reseller on the Resellers page, so their line has no Collect.
    */
-  const CARDS: { kind: CashCollectionKind; label: string }[] = [
+  // Resellers are paid per Reseller, not collected here.
+  type Kind = Exclude<CashCollectionKind, "reseller">;
+  const CARDS: { kind: Kind; label: string; hint?: string }[] = [
     { kind: "coin_box", label: "Coin Box" },
-    { kind: "voucher_cash", label: "Voucher Cash" },
+    { kind: "voucher_cash", label: "Voucher Cash", hint: "Counter cash: Voucher Sales made without a Reseller." },
   ];
 
   let cashOnHand = $state<CashOnHand | null>(null);
   let loadError = $state("");
-  let confirming = $state<CashCollectionKind | null>(null);
+  let confirming = $state<Kind | null>(null);
   let busy = $state(false);
 
   async function load(): Promise<void> {
@@ -32,7 +36,7 @@
     }
   }
 
-  async function collect(kind: CashCollectionKind, label: string): Promise<void> {
+  async function collect(kind: Kind, label: string): Promise<void> {
     busy = true;
     try {
       const recorded = await api.collectCash(kind);
@@ -56,12 +60,13 @@
       Couldn't load cash on hand: {loadError}
     </div>
   {:else if cashOnHand}
-    <div class="grid gap-4 md:grid-cols-2">
+    <div class="grid gap-4 md:grid-cols-3">
       {#each CARDS as card (card.kind)}
         {@const state = cashOnHand[card.kind]}
         <section class="rounded-lg border bg-card p-4" aria-label={card.label}>
           <p class="text-sm text-muted-foreground">{card.label} · Uncollected</p>
           <p class="mt-1 text-2xl font-bold tabular-nums">{formatMoney(state.uncollected_cents)}</p>
+          {#if card.hint}<p class="mt-1 text-xs text-muted-foreground">{card.hint}</p>{/if}
           <p class="mt-1 text-xs text-muted-foreground">
             Last collected:
             {#if state.last_collection}
@@ -79,6 +84,12 @@
           </Button>
         </section>
       {/each}
+      <section class="rounded-lg border bg-card p-4" aria-label="Resellers owe">
+        <p class="text-sm text-muted-foreground">Resellers owe</p>
+        <p class="mt-1 text-2xl font-bold tabular-nums">{formatMoney(cashOnHand.resellers.uncollected_cents)}</p>
+        <p class="mt-1 text-xs text-muted-foreground">Held by Resellers for their redeemed cards.</p>
+        <Button class="mt-3" variant="outline" href="/admin/resellers">View Resellers</Button>
+      </section>
     </div>
   {/if}
 </section>

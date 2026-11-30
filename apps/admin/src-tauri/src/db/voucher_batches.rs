@@ -16,6 +16,13 @@ use crate::{
 const BATCH_NAME_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 const BATCH_NAME_LENGTH: usize = 5;
 
+/// A batch row with its Reseller's name; `b` is `voucher_batches`.
+const SELECT_BATCH: &str = "SELECT b.id, b.name, b.prefix, b.suffix_length, b.count, b.kind,
+        b.seconds_value, b.points_value_centi, b.cash_amount_cents,
+        b.expires_at, b.created_at, b.voided_at, b.voided_audit_event_id,
+        b.reseller_id, r.name AS reseller_name, b.reseller_price_cents
+ FROM voucher_batches b LEFT JOIN resellers r ON r.id = b.reseller_id";
+
 pub async fn create_voucher_batch(
     pool: &SqlitePool,
     input: &CreateVoucherBatchInput,
@@ -55,6 +62,31 @@ pub async fn create_voucher_batch(
         "promo"
     };
 
+    // Reseller (ADR-0093): both or neither, only on a sold batch, and
+    // 0 < Reseller Price <= Face Value.
+    let reseller = match (input.reseller_id.as_deref(), input.reseller_price_cents) {
+        (None, None) => None,
+        (Some(id), Some(price)) => {
+            if kind != "sold" {
+                return Err(AppError::InvalidInput(
+                    "a promo batch cannot have a Reseller".to_owned(),
+                ));
+            }
+            if !(1..=cash_amount_cents).contains(&price) {
+                return Err(AppError::InvalidInput(
+                    "reseller_price_cents must be greater than 0 and at most the Face Value"
+                        .to_owned(),
+                ));
+            }
+            Some((id, price))
+        }
+        _ => {
+            return Err(AppError::InvalidInput(
+                "reseller_id and reseller_price_cents must be given together".to_owned(),
+            ))
+        }
+    };
+
     if let Some(expires_at) = input.expires_at.as_deref() {
         chrono::DateTime::parse_from_rfc3339(expires_at)
             .map_err(|_| AppError::InvalidInput("expires_at must be RFC 3339".to_owned()))?;
@@ -64,6 +96,21 @@ pub async fn create_voucher_batch(
 
     // --- Start transaction ---
     let mut transaction = super::begin_immediate(pool).await?;
+    if let Some((reseller_id, _)) = reseller {
+        let archived_at: Option<Option<String>> =
+            sqlx::query_scalar("SELECT archived_at FROM resellers WHERE id = ?")
+                .bind(reseller_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+        match archived_at {
+            None => return Err(AppError::NotFound("Reseller".to_owned())),
+            Some(Some(_)) => {
+                return Err(AppError::Conflict("Reseller is archived".to_owned()));
+            }
+            Some(None) => {}
+        }
+    }
+    let (reseller_id, reseller_price_cents) = reseller.unzip();
     let batch_name = generate_unique_batch_name(&mut transaction).await?;
 
     // Write audit event for the batch mint.
@@ -84,7 +131,9 @@ pub async fn create_voucher_batch(
         "points_value_centi": points_value_centi,
         "cash_amount_cents": cash_amount_cents,
         "kind": kind,
-        "expires_at": input.expires_at
+        "expires_at": input.expires_at,
+        "reseller_id": reseller_id,
+        "reseller_price_cents": reseller_price_cents
     });
     let audit_event_id = audit::append(&mut transaction, event).await?;
 
@@ -93,8 +142,8 @@ pub async fn create_voucher_batch(
         "INSERT INTO voucher_batches (
            id, name, prefix, suffix_length, count, kind,
            seconds_value, points_value_centi, cash_amount_cents,
-           expires_at, audit_event_id
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+           expires_at, audit_event_id, reseller_id, reseller_price_cents
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&batch_id)
     .bind(&batch_name)
@@ -107,6 +156,8 @@ pub async fn create_voucher_batch(
     .bind(cash_amount_cents)
     .bind(&input.expires_at)
     .bind(&audit_event_id)
+    .bind(reseller_id)
+    .bind(reseller_price_cents)
     .execute(&mut *transaction)
     .await?;
 
@@ -260,34 +311,11 @@ fn is_unique_violation(error: &sqlx::Error) -> bool {
 
 /// Read a single voucher batch by ID.
 async fn voucher_batch_by_id(pool: &SqlitePool, id: &str) -> AppResult<VoucherBatch> {
-    sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            String,
-            i64,
-            i64,
-            String,
-            i64,
-            i64,
-            i64,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<String>,
-        ),
-    >(
-        "SELECT id, name, prefix, suffix_length, count, kind,
-                seconds_value, points_value_centi, cash_amount_cents,
-                expires_at, created_at, voided_at, voided_audit_event_id
-         FROM voucher_batches WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?
-    .map(VoucherBatch::from)
-    .ok_or_else(|| AppError::NotFound("voucher batch".to_owned()))
+    sqlx::query_as::<_, VoucherBatch>(&format!("{SELECT_BATCH} WHERE b.id = ?"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("voucher batch".to_owned()))
 }
 
 /// List all batches, most recent first.
@@ -296,29 +324,9 @@ pub async fn list_voucher_batches(
     limit: i64,
     offset: i64,
 ) -> AppResult<Vec<VoucherBatchSummary>> {
-    let batches = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            String,
-            i64,
-            i64,
-            String,
-            i64,
-            i64,
-            i64,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<String>,
-        ),
-    >(
-        "SELECT id, name, prefix, suffix_length, count, kind,
-                seconds_value, points_value_centi, cash_amount_cents,
-                expires_at, created_at, voided_at, voided_audit_event_id
-         FROM voucher_batches ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-    )
+    let batches = sqlx::query_as::<_, VoucherBatch>(&format!(
+        "{SELECT_BATCH} ORDER BY b.created_at DESC, b.id DESC LIMIT ? OFFSET ?"
+    ))
     .bind(limit.clamp(1, 200))
     .bind(offset.max(0))
     .fetch_all(pool)
@@ -335,7 +343,6 @@ pub async fn list_voucher_batches(
 
     Ok(batches
         .into_iter()
-        .map(VoucherBatch::from)
         .map(|batch| VoucherBatchSummary {
             redeemed_count: redeemed_counts.get(&batch.id).copied().unwrap_or(0),
             batch,
@@ -535,6 +542,8 @@ mod tests {
                 points_value_centi: 0,
                 cash_amount_cents: Some(0),
                 expires_at: None,
+                reseller_id: None,
+                reseller_price_cents: None,
             },
         )
         .await?;
@@ -594,6 +603,8 @@ mod tests {
                 points_value_centi: 0,
                 cash_amount_cents: Some(0),
                 expires_at: None,
+                reseller_id: None,
+                reseller_price_cents: None,
             },
         )
         .await?;
@@ -657,6 +668,8 @@ mod tests {
                 points_value_centi: 0,
                 cash_amount_cents: Some(5000), // ₱50 card
                 expires_at: None,
+                reseller_id: None,
+                reseller_price_cents: None,
             },
         )
         .await?;
@@ -688,6 +701,8 @@ mod tests {
                     points_value_centi: 0,
                     cash_amount_cents: Some(0),
                     expires_at: None,
+                    reseller_id: None,
+                    reseller_price_cents: None,
                 }
             )
             .await,
@@ -706,6 +721,8 @@ mod tests {
                     points_value_centi: 0,
                     cash_amount_cents: Some(0),
                     expires_at: None,
+                    reseller_id: None,
+                    reseller_price_cents: None,
                 }
             )
             .await,
@@ -724,6 +741,8 @@ mod tests {
                     points_value_centi: 0,
                     cash_amount_cents: Some(0),
                     expires_at: None,
+                    reseller_id: None,
+                    reseller_price_cents: None,
                 }
             )
             .await,
@@ -743,6 +762,8 @@ mod tests {
                         points_value_centi: 0,
                         cash_amount_cents: Some(0),
                         expires_at: None,
+                        reseller_id: None,
+                        reseller_price_cents: None,
                     }
                 )
                 .await,
@@ -762,6 +783,8 @@ mod tests {
                     points_value_centi: 0,
                     cash_amount_cents: Some(0),
                     expires_at: None,
+                    reseller_id: None,
+                    reseller_price_cents: None,
                 }
             )
             .await,
@@ -780,6 +803,8 @@ mod tests {
                     points_value_centi: 0,
                     cash_amount_cents: Some(0),
                     expires_at: None,
+                    reseller_id: None,
+                    reseller_price_cents: None,
                 }
             )
             .await,
@@ -796,6 +821,8 @@ mod tests {
                     points_value_centi: 0,
                     cash_amount_cents: Some(0),
                     expires_at: None,
+                    reseller_id: None,
+                    reseller_price_cents: None,
                 }
             )
             .await,
@@ -814,6 +841,8 @@ mod tests {
                     points_value_centi: 0,
                     cash_amount_cents: Some(0),
                     expires_at: Some("not-a-date".to_owned()),
+                    reseller_id: None,
+                    reseller_price_cents: None,
                 }
             )
             .await,
@@ -838,6 +867,8 @@ mod tests {
                 points_value_centi: 5,
                 cash_amount_cents: Some(0),
                 expires_at: None,
+                reseller_id: None,
+                reseller_price_cents: None,
             },
         )
         .await?;
@@ -880,6 +911,8 @@ mod tests {
                 points_value_centi: 0,
                 cash_amount_cents: Some(0),
                 expires_at: None,
+                reseller_id: None,
+                reseller_price_cents: None,
             },
         )
         .await?;
@@ -917,6 +950,8 @@ mod tests {
                 points_value_centi: 0,
                 cash_amount_cents: Some(1000),
                 expires_at: None,
+                reseller_id: None,
+                reseller_price_cents: None,
             },
         )
         .await?;
@@ -1043,6 +1078,8 @@ mod tests {
                 points_value_centi: 0,
                 cash_amount_cents: Some(0),
                 expires_at: None,
+                reseller_id: None,
+                reseller_price_cents: None,
             },
         )
         .await?;
@@ -1084,6 +1121,8 @@ mod tests {
                 points_value_centi: 3,
                 cash_amount_cents: Some(0),
                 expires_at: None,
+                reseller_id: None,
+                reseller_price_cents: None,
             },
         )
         .await?;
@@ -1173,6 +1212,8 @@ mod tests {
                 points_value_centi: 0,
                 cash_amount_cents: Some(2000), // ₱20 card
                 expires_at: None,
+                reseller_id: None,
+                reseller_price_cents: None,
             },
         )
         .await?;
@@ -1247,6 +1288,8 @@ mod tests {
                 points_value_centi: 3,
                 cash_amount_cents: Some(1_000),
                 expires_at: None,
+                reseller_id: None,
+                reseller_price_cents: None,
             },
         )
         .await?;
@@ -1295,6 +1338,8 @@ mod tests {
                 points_value_centi: 0,
                 cash_amount_cents: Some(1000),
                 expires_at: None,
+                reseller_id: None,
+                reseller_price_cents: None,
             },
         )
         .await?;

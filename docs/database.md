@@ -403,23 +403,33 @@ the same SQLite transaction. The audit event's `summary` includes the optional
 reason so the audit viewer's free-text search can find it. A negative delta is
 a compensating event, not an audit-history edit (ADR-0015).
 
-## Cash Collections (migration 0060)
+## Cash Collections (migrations 0060, 0064)
 
-`cash_collections` records custody of cash, never revenue (ADR-0091):
-`id`, `kind` (`coin_box` | `voucher_cash`), `amount_cents` (positive integer)
-and server `collected_at` (`CURRENT_TIMESTAMP`, second precision). It is
-append-only: triggers `cash_collections_no_update` and
-`cash_collections_no_delete` abort `UPDATE` and `DELETE`. Index
-`idx_cash_collections_kind` on `(kind, collected_at)`. It belongs to the
-**Ledger** Backup Set.
+`cash_collections` records custody of cash, never revenue (ADR-0091,
+ADR-0093): `id`, `kind` (`coin_box` | `voucher_cash` | `reseller`),
+`amount_cents` (positive integer), server `collected_at` (`CURRENT_TIMESTAMP`,
+second precision), nullable `reseller_id` (references `resellers`) and
+nullable `note` (1–200 characters, `NULL` when empty). A CHECK ties
+`reseller_id` to the kind: a row names a Reseller if and only if its kind is
+`reseller`. It is append-only: triggers `cash_collections_no_update` and
+`cash_collections_no_delete` abort `UPDATE` and `DELETE`. Indexes
+`idx_cash_collections_kind` on `(kind, collected_at)` and
+`idx_cash_collections_reseller` on `(reseller_id, collected_at)` for Reseller
+rows. It belongs to the **Ledger** Backup Set.
+
+Migration 0064 rebuilt the table (create, copy, drop, rename, then recreate
+the index and both triggers) to add the `reseller` kind, `reseller_id` and
+`note`; existing rows were copied unchanged.
 
 Uncollected(kind) is `report_cash_revenue` sales of that kind (Coin: `coin_accepted`,
 `rejection_credit`; Voucher: `voucher_sold`, `sold_voucher_redeemed`) minus
-`SUM(amount_cents)` of that kind's rows. There is no timestamp boundary. Each
+`SUM(amount_cents)` of that kind's rows; Voucher Cash also leaves out every
+Reseller's sales. Reseller Uncollected is one Reseller's sales minus the sum of
+that Reseller's `reseller` rows. There is no timestamp boundary. Each
 collection also appends one non-cash `cash_collected` audit event (category
 `custody`).
 
-## Voucher batches (migrations 0016, 0019, 0020, 0021)
+## Voucher batches (migrations 0016, 0019, 0020, 0021, 0063)
 
 `voucher_batches` stores one row per batch generation action. Columns: id,
 immutable globally unique `name` (five case-sensitive Base62 characters), prefix
@@ -428,6 +438,14 @@ kind (sold/promo inferred from cash_amount_cents), uniform seconds_value and
 points_value_centi, cash_amount_cents, optional expires_at, created_at,
 voided_at, voided_audit_event_id, and audit_event_id (the single
 `voucher_batch_minted` event).
+
+Migration 0063 adds nullable `reseller_id` (references `resellers`) and
+`reseller_price_cents` (ADR-0093). A CHECK keeps them both set or both NULL,
+and when set requires kind `sold` and 0 < Reseller Price ≤ `cash_amount_cents`
+(the Face Value). The trigger `voucher_batches_reseller_fixed` refuses any
+update of either column: they are fixed at mint. Existing batches keep
+neither. `vouchers.sold_amount_cents` stays the Face Value; redemption of a
+card from a reseller batch reads the Reseller Price from its batch.
 
 Codes follow the format `PREFIX-XXXX-...` with suffix characters from the
 32-char unambiguous set (A-Z minus O/I, 2-9), dash-grouped every 4. Uniqueness
@@ -438,8 +456,9 @@ collision.
 cards (`cash_amount_cents > 0`), `sold_at` is NULL at mint — cash is recognised
 at redemption per ADR-0040. Redemption writes one `sold_voucher_redeemed`
 event carrying `cash_flag = true`, the cash amount, and the credited value.
-Single-mint sold redemption carries `cash_flag = false` because its cash was
-already recorded by `voucher_sold` at mint.
+Its amount is the batch's Reseller Price when it has one. Single-mint sold
+redemption carries `cash_flag = false` because its cash was already recorded
+by `voucher_sold` at mint.
 
 When a batch is voided, one SQLite transaction sets the batch's `voided_at`,
 changes every still-active card to the persisted `voided` voucher status, and
@@ -455,6 +474,25 @@ Canonical audit event types added in migration 0016:
   Actor = `admin`, cash_flag = false.
 - `voucher_batch_voided`: batch void action; records active card count.
   Actor = `admin`, cash_flag = false.
+
+## Resellers (migration 0062)
+
+`resellers` holds the owner's Reseller records (ADR-0093): `id`, `name`
+(trimmed by the server, 1–60 characters), optional `note` (1–200 characters,
+`NULL` when empty), `archived_at` (`NULL` while active) and server
+`created_at`, plus `name_key`, the name lowercased by the server. The unique
+index `idx_resellers_name` on `name_key` keeps names unique case-insensitively,
+non-ASCII letters included (`Peña` and `PEÑA` clash), archived rows included.
+SQLite's `NOCASE` folds ASCII only, so the key is computed in Rust. The
+application has no delete path: a Reseller is archived, never deleted, and
+cannot be made active again. A Reseller is not an Account and has none.
+
+It belongs to the **Vouchers** Backup Set beside `voucher_batches`; there is
+no eighth Backup Set, because restore requires exactly the seven existing ones.
+
+Create, edit and archive each append one non-cash admin audit event,
+`reseller_created`, `reseller_updated` or `reseller_archived`, with
+`{ reseller_id, name, note }` metadata, in the same transaction as the write.
 
 ## Voucher Template (migration 0018)
 

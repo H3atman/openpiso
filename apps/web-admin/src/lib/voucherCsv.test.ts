@@ -17,6 +17,9 @@ function batch(): VoucherBatchDetail {
     created_at: "2026-07-20T10:00:00Z",
     voided_at: null,
     voided_audit_event_id: null,
+    reseller_id: null,
+    reseller_name: null,
+    reseller_price_cents: null,
     redeemed_count: 1,
     vouchers: [
       {

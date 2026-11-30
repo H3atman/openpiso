@@ -4,6 +4,7 @@
 - Date: 2026-11-26
 - Deciders: shop owner (product)
 - Relates to: [ADR-0014](0014-reporting-model.md), [ADR-0015](0015-audit-log.md), [ADR-0020](0020-voucher-recognition-and-expiry.md), [ADR-0040](0040-voucher-batch.md), [ADR-0054](0054-backup-and-restore.md), [ADR-0069](0069-rejection-credit.md)
+- Amended by: [ADR-0093](0093-resellers-and-reseller-collections.md) (a Reseller Collection carries an owner-typed amount, capped at Reseller Uncollected, and a note; coin box and voucher cash still carry only the kind)
 
 ## Context
 

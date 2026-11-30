@@ -1015,26 +1015,52 @@ never enters the box. See
 ### Voucher Sales **(decided)**
 
 The part of **Cash Revenue** from `sold` vouchers — cash the owner took at the
-counter, never through the coin acceptor. Distinct from **Coin Sales**. See
-[ADR-0091](adr/0091-cash-collection-records-custody-not-revenue.md).
+counter or is owed by a **Reseller**, never through the coin acceptor. A card
+with a **Reseller Price** counts at that price, otherwise at its **Face
+Value**. Distinct from **Coin Sales**. See
+[ADR-0091](adr/0091-cash-collection-records-custody-not-revenue.md) and
+[ADR-0093](adr/0093-resellers-and-reseller-collections.md).
 
 ### Cash Collection **(decided)**
 
 An owner action recording that cash has been taken from where it accumulated.
-Two kinds: a **Coin Box Collection** (emptying the coin box, covering **Coin
-Sales**) and a **Voucher Cash Collection** (taking counter cash, covering
-**Voucher Sales**). One action collects everything of its kind not yet
+Three kinds: a **Coin Box Collection** (emptying the coin box, covering **Coin
+Sales**), a **Voucher Cash Collection** (taking counter cash, covering
+**Voucher Sales** made without a **Reseller**), and a **Reseller Collection**.
+A Coin Box or Voucher Cash Collection collects everything of its kind not yet
 collected, up to that moment; the amount is the system's figure, not an owner
 count. It records custody only: it never lowers Coin Sales, Voucher Sales, or
 Cash Revenue. Stored in `cash_collections` plus a `custody` Audit Log event; no
-undo. See [ADR-0091](adr/0091-cash-collection-records-custody-not-revenue.md).
+undo. See [ADR-0091](adr/0091-cash-collection-records-custody-not-revenue.md)
+and [ADR-0093](adr/0093-resellers-and-reseller-collections.md).
 _Avoid_: coins out, cash out, withdrawal, payout.
+
+### Reseller Collection **(decided)**
+
+The **Cash Collection** recording a payment the owner received from one
+**Reseller**. Unlike the other kinds it may be partial: the owner enters the
+amount, greater than zero and no more than that Reseller's **Reseller
+Uncollected**, with an optional note. The owner can read back each Reseller's
+past collections with their notes.
+See [ADR-0093](adr/0093-resellers-and-reseller-collections.md).
+_Avoid_: partial collection, remittance, reseller payment.
+
+### Reseller Uncollected **(decided)**
+
+For one **Reseller**, the **Voucher Sales** from their redeemed cards minus the
+sum of their **Reseller Collections**: what that Reseller still owes the owner.
+It is held by the Reseller, not at the counter, so it is outside the Voucher
+Cash **Uncollected** figure. Shown to the Reseller as "To remit".
+See [ADR-0093](adr/0093-resellers-and-reseller-collections.md).
+_Avoid_: reseller balance, remittance due, receivable.
 
 ### Uncollected **(decided)**
 
-For one kind of **Cash Collection**, all-time sales of that kind minus the sum
-of that kind's collections — the cash the system believes is still in the coin
-box (or at the counter). There is no timestamp cut-off. See
+For a **Coin Box Collection** or a **Voucher Cash Collection**, all-time sales
+of that kind minus the sum of that kind's collections — the cash the system believes is still in the coin
+box (or at the counter). Voucher Cash Uncollected leaves out sales made through
+a **Reseller**; those are **Reseller Uncollected**. There is no timestamp
+cut-off. See
 [ADR-0091](adr/0091-cash-collection-records-custody-not-revenue.md).
 
 ### Free Time Dispensed **(decided)**
@@ -1073,7 +1099,8 @@ A first-class owner-minted group of 1–1000 Vouchers generated in one action.
 Each has an immutable, globally unique server-generated **Batch Name** of five
 case-sensitive Base62 characters for owner-facing identification, while its
 owner-chosen prefix remains the voucher-code prefix. Vouchers share that prefix,
-uniform time/points/cash values, and optional expiry. Kind is
+uniform time/points/cash values, and optional expiry. A `sold` batch may name a
+**Reseller** and a **Reseller Price**. Kind is
 inferred: per-card cash amount > 0 → `sold`, 0 → `promo`. Batch codes are
 `PREFIX-` plus an owner-chosen number (6–16) of random chars from a 32-char
 unambiguous set, dash-grouped every 4; prefix is 2–8 chars A–Z/0–9. Unlike
@@ -1083,6 +1110,35 @@ redemption**, never at mint. A batch is reopenable for re-print, CSV re-export
 cards become unredeemable in one audited action; redeemed cards are untouched.
 Minting audits once per batch, not per card. See
 [ADR-0040](adr/0040-voucher-batch.md).
+
+### Face Value **(decided)**
+
+The per-card price of a `sold` Voucher as the end customer sees it: the amount
+printed on the card and exported with it. Without a **Reseller Price**, it is
+also the amount the card adds to **Voucher Sales**.
+See [ADR-0093](adr/0093-resellers-and-reseller-collections.md).
+_Avoid_: list price, retail price.
+
+### Reseller Price **(decided)**
+
+An optional per-card amount on a **Voucher Batch** sold in bulk to a reseller,
+greater than zero and no more than the **Face Value**, uniform across the batch
+and fixed when the batch is minted. When set, it replaces the Face Value as the
+amount each card adds to **Voucher Sales**, still recognized at redemption; the
+reseller keeps the difference. The card keeps showing the Face Value.
+See [ADR-0093](adr/0093-resellers-and-reseller-collections.md).
+_Avoid_: discount, wholesale price, custom price.
+
+### Reseller **(decided)**
+
+A person or shop the owner sells **Voucher Batches** to in bulk at a **Reseller
+Price**, who sells the cards on at **Face Value** and keeps the difference. An
+owner-kept record with a name and an optional note; it is not an **Account**,
+though it may be linked to one. Every batch with a Reseller Price names its
+Reseller. The Reseller pays the owner only for cards that have been redeemed. A
+Reseller is archived, never deleted.
+See [ADR-0093](adr/0093-resellers-and-reseller-collections.md).
+_Avoid_: agent, dealer, distributor, sub-vendor.
 
 ### Voucher Template **(decided)**
 

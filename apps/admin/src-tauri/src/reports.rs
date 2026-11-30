@@ -1204,6 +1204,8 @@ mod tests {
                 points_value_centi: 0,
                 cash_amount_cents: Some(1_000),
                 expires_at: None,
+                reseller_id: None,
+                reseller_price_cents: None,
             },
         )
         .await?;

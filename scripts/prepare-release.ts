@@ -119,7 +119,7 @@ export function releaseDocuments(input: {
 // Read the registered migration table, not unregistered files in migrations/.
 export function deriveSchemaVersion(source: string): number {
   const table =
-    /let migrations:\s*&\[\(i64, &str\)\]\s*=\s*&\[([\s\S]*?)\];/.exec(
+    /(?:let migrations|const MIGRATIONS):\s*&\[\(i64, &str\)\]\s*=\s*&\[([\s\S]*?)\];/.exec(
       source,
     )?.[1];
   const guard = /const CURRENT_SCHEMA_VERSION:\s*i64\s*=\s*(\d+);/.exec(
@@ -127,7 +127,7 @@ export function deriveSchemaVersion(source: string): number {
   )?.[1];
   const entries = [
     ...(table ?? "").matchAll(
-      /\(\s*(\d+)_i64,\s*include_str!\("\.\.\/\.\.\/migrations\/(\d+)_[^"]+\.sql"\)/g,
+      /\(\s*(\d+)(?:_i64)?,\s*include_str!\("\.\.\/\.\.\/migrations\/(\d+)_[^"]+\.sql"\)/g,
     ),
   ];
   if (

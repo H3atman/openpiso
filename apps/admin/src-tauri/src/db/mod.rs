@@ -18,6 +18,7 @@ pub mod points_wheel;
 pub mod rates;
 pub mod redemption_tiers;
 pub mod rejection_credits;
+pub mod resellers;
 pub mod settings;
 pub mod shop_hours;
 pub mod tamper;
@@ -102,7 +103,7 @@ pub use voucher_batches::{
 };
 pub use vouchers::{create_voucher, redeem_voucher, void_voucher, vouchers};
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 61;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 64;
 
 pub async fn connect(database_path: &Path, backup_directory: &Path) -> AppResult<SqlitePool> {
     let options = SqliteConnectOptions::new()
@@ -143,7 +144,248 @@ pub async fn begin_immediate(pool: &SqlitePool) -> AppResult<Transaction<'static
     Ok(pool.begin_with("BEGIN IMMEDIATE").await?)
 }
 
+/// Every migration, in order. Released entries are never edited.
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../../migrations/0001_initial.sql")),
+    (2, include_str!("../../migrations/0002_accounts_audit.sql")),
+    (3, include_str!("../../migrations/0003_points_economy.sql")),
+    (
+        4,
+        include_str!("../../migrations/0004_vouchers_redemption.sql"),
+    ),
+    (5, include_str!("../../migrations/0005_spin_the_wheel.sql")),
+    (
+        6,
+        include_str!("../../migrations/0006_reporting_audit_review.sql"),
+    ),
+    (
+        7,
+        include_str!("../../migrations/0007_coin_device_settings.sql"),
+    ),
+    (
+        8,
+        include_str!("../../migrations/0008_terminal_selection_timers.sql"),
+    ),
+    (
+        9,
+        include_str!("../../migrations/0009_account_transfers.sql"),
+    ),
+    (10, include_str!("../../migrations/0010_pc_identity.sql")),
+    (
+        11,
+        include_str!("../../migrations/0011_shutdown_grace_setting.sql"),
+    ),
+    (12, include_str!("../../migrations/0012_theme_settings.sql")),
+    (
+        13,
+        include_str!("../../migrations/0013_fractional_points_centipoints.sql"),
+    ),
+    (
+        14,
+        include_str!("../../migrations/0014_redemption_tiers.sql"),
+    ),
+    (
+        15,
+        include_str!("../../migrations/0015_redemption_tier_api.sql"),
+    ),
+    (
+        16,
+        include_str!("../../migrations/0016_voucher_batches.sql"),
+    ),
+    (
+        17,
+        include_str!("../../migrations/0017_dash_insensitive_codes.sql"),
+    ),
+    (
+        18,
+        include_str!("../../migrations/0018_voucher_template.sql"),
+    ),
+    (
+        19,
+        include_str!("../../migrations/0019_physical_voucher_void_status.sql"),
+    ),
+    (
+        20,
+        include_str!("../../migrations/0020_voucher_batch_names.sql"),
+    ),
+    (
+        21,
+        include_str!("../../migrations/0021_individual_voucher_void.sql"),
+    ),
+    (
+        22,
+        include_str!("../../migrations/0022_inter_coin_gap_default.sql"),
+    ),
+    (
+        23,
+        include_str!("../../migrations/0023_coin_pin_polarity.sql"),
+    ),
+    (
+        24,
+        include_str!("../../migrations/0024_offline_grace_setting.sql"),
+    ),
+    (
+        25,
+        include_str!("../../migrations/0025_wheel_segment_rebuild.sql"),
+    ),
+    (
+        26,
+        include_str!("../../migrations/0026_points_minted_by_wheel.sql"),
+    ),
+    (
+        27,
+        include_str!("../../migrations/0027_equal_slice_wheel_segments.sql"),
+    ),
+    (28, include_str!("../../migrations/0028_bokya_rate.sql")),
+    (29, include_str!("../../migrations/0029_coin_promo.sql")),
+    (
+        30,
+        include_str!("../../migrations/0030_coin_promo_reporting.sql"),
+    ),
+    (31, include_str!("../../migrations/0031_shop_hours.sql")),
+    (
+        32,
+        include_str!("../../migrations/0032_shop_hours_audit.sql"),
+    ),
+    (
+        33,
+        include_str!("../../migrations/0033_backup_schedule.sql"),
+    ),
+    (
+        34,
+        include_str!("../../migrations/0034_backup_schedule_next_due.sql"),
+    ),
+    (
+        35,
+        include_str!("../../migrations/0035_account_import_provenance.sql"),
+    ),
+    (
+        36,
+        include_str!("../../migrations/0036_notification_read_state.sql"),
+    ),
+    (
+        37,
+        include_str!("../../migrations/0037_active_account_username_uniqueness.sql"),
+    ),
+    (
+        38,
+        include_str!("../../migrations/0038_fresh_coin_20_candidate.sql"),
+    ),
+    (
+        39,
+        include_str!("../../migrations/0039_account_session_history.sql"),
+    ),
+    (
+        40,
+        include_str!("../../migrations/0040_pc_clock_difference.sql"),
+    ),
+    (
+        41,
+        include_str!("../../migrations/0041_rejection_credits.sql"),
+    ),
+    (
+        42,
+        include_str!("../../migrations/0042_pc_monitoring_incidents.sql"),
+    ),
+    (
+        43,
+        include_str!("../../migrations/0043_pc_monitoring_suppressions.sql"),
+    ),
+    (
+        44,
+        include_str!("../../migrations/0044_host_probe_coverage_close_reason.sql"),
+    ),
+    (
+        45,
+        include_str!("../../migrations/0045_pc_guard_coverage_diagnostic.sql"),
+    ),
+    (
+        46,
+        include_str!("../../migrations/0046_guard_recovered_close_reason.sql"),
+    ),
+    (
+        47,
+        include_str!("../../migrations/0047_telegram_integration.sql"),
+    ),
+    (
+        48,
+        include_str!("../../migrations/0048_telegram_outbox.sql"),
+    ),
+    (
+        49,
+        include_str!("../../migrations/0049_telegram_delivery_batches.sql"),
+    ),
+    (
+        50,
+        include_str!("../../migrations/0050_wheel_remaining_before_seconds.sql"),
+    ),
+    (
+        51,
+        include_str!("../../migrations/0051_client_recovery_escalation.sql"),
+    ),
+    (
+        52,
+        include_str!("../../migrations/0052_diagnostics_mode.sql"),
+    ),
+    (53, include_str!("../../migrations/0053_telemetry.sql")),
+    (
+        54,
+        include_str!("../../migrations/0054_onboarding_grace_defaults.sql"),
+    ),
+    (
+        55,
+        include_str!("../../migrations/0055_attendance_foundation.sql"),
+    ),
+    (
+        56,
+        include_str!("../../migrations/0056_attendance_earning.sql"),
+    ),
+    (
+        57,
+        include_str!("../../migrations/0057_attendance_claims.sql"),
+    ),
+    (
+        58,
+        include_str!("../../migrations/0058_attendance_reporting.sql"),
+    ),
+    (
+        59,
+        include_str!("../../migrations/0059_wheel_password_confirmation.sql"),
+    ),
+    (
+        60,
+        include_str!("../../migrations/0060_cash_collections.sql"),
+    ),
+    (
+        61,
+        include_str!("../../migrations/0061_voucher_price_tier_default.sql"),
+    ),
+    (62, include_str!("../../migrations/0062_resellers.sql")),
+    (
+        63,
+        include_str!("../../migrations/0063_voucher_batch_reseller_price.sql"),
+    ),
+    (
+        64,
+        include_str!("../../migrations/0064_reseller_collections.sql"),
+    ),
+];
+
 pub(crate) async fn run_migrations(pool: &SqlitePool, backup_directory: &Path) -> AppResult<()> {
+    debug_assert_eq!(
+        MIGRATIONS.last().map(|(version, _)| *version),
+        Some(CURRENT_SCHEMA_VERSION)
+    );
+    apply_migrations(pool, backup_directory, MIGRATIONS).await
+}
+
+/// The migrator: applies whichever of `migrations` are pending. Tests pass a
+/// prefix of [`MIGRATIONS`] to build a database at an older schema version.
+async fn apply_migrations(
+    pool: &SqlitePool,
+    backup_directory: &Path,
+    migrations: &[(i64, &str)],
+) -> AppResult<()> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS _openpiso_migrations (
            version INTEGER PRIMARY KEY,
@@ -153,239 +395,7 @@ pub(crate) async fn run_migrations(pool: &SqlitePool, backup_directory: &Path) -
     .execute(pool)
     .await?;
 
-    let migrations: &[(i64, &str)] = &[
-        (1_i64, include_str!("../../migrations/0001_initial.sql")),
-        (
-            2_i64,
-            include_str!("../../migrations/0002_accounts_audit.sql"),
-        ),
-        (
-            3_i64,
-            include_str!("../../migrations/0003_points_economy.sql"),
-        ),
-        (
-            4_i64,
-            include_str!("../../migrations/0004_vouchers_redemption.sql"),
-        ),
-        (
-            5_i64,
-            include_str!("../../migrations/0005_spin_the_wheel.sql"),
-        ),
-        (
-            6_i64,
-            include_str!("../../migrations/0006_reporting_audit_review.sql"),
-        ),
-        (
-            7_i64,
-            include_str!("../../migrations/0007_coin_device_settings.sql"),
-        ),
-        (
-            8_i64,
-            include_str!("../../migrations/0008_terminal_selection_timers.sql"),
-        ),
-        (
-            9_i64,
-            include_str!("../../migrations/0009_account_transfers.sql"),
-        ),
-        (
-            10_i64,
-            include_str!("../../migrations/0010_pc_identity.sql"),
-        ),
-        (
-            11_i64,
-            include_str!("../../migrations/0011_shutdown_grace_setting.sql"),
-        ),
-        (
-            12_i64,
-            include_str!("../../migrations/0012_theme_settings.sql"),
-        ),
-        (
-            13_i64,
-            include_str!("../../migrations/0013_fractional_points_centipoints.sql"),
-        ),
-        (
-            14_i64,
-            include_str!("../../migrations/0014_redemption_tiers.sql"),
-        ),
-        (
-            15_i64,
-            include_str!("../../migrations/0015_redemption_tier_api.sql"),
-        ),
-        (
-            16_i64,
-            include_str!("../../migrations/0016_voucher_batches.sql"),
-        ),
-        (
-            17_i64,
-            include_str!("../../migrations/0017_dash_insensitive_codes.sql"),
-        ),
-        (
-            18_i64,
-            include_str!("../../migrations/0018_voucher_template.sql"),
-        ),
-        (
-            19_i64,
-            include_str!("../../migrations/0019_physical_voucher_void_status.sql"),
-        ),
-        (
-            20_i64,
-            include_str!("../../migrations/0020_voucher_batch_names.sql"),
-        ),
-        (
-            21_i64,
-            include_str!("../../migrations/0021_individual_voucher_void.sql"),
-        ),
-        (
-            22_i64,
-            include_str!("../../migrations/0022_inter_coin_gap_default.sql"),
-        ),
-        (
-            23_i64,
-            include_str!("../../migrations/0023_coin_pin_polarity.sql"),
-        ),
-        (
-            24_i64,
-            include_str!("../../migrations/0024_offline_grace_setting.sql"),
-        ),
-        (
-            25_i64,
-            include_str!("../../migrations/0025_wheel_segment_rebuild.sql"),
-        ),
-        (
-            26_i64,
-            include_str!("../../migrations/0026_points_minted_by_wheel.sql"),
-        ),
-        (
-            27_i64,
-            include_str!("../../migrations/0027_equal_slice_wheel_segments.sql"),
-        ),
-        (28_i64, include_str!("../../migrations/0028_bokya_rate.sql")),
-        (29_i64, include_str!("../../migrations/0029_coin_promo.sql")),
-        (
-            30_i64,
-            include_str!("../../migrations/0030_coin_promo_reporting.sql"),
-        ),
-        (31_i64, include_str!("../../migrations/0031_shop_hours.sql")),
-        (
-            32_i64,
-            include_str!("../../migrations/0032_shop_hours_audit.sql"),
-        ),
-        (
-            33_i64,
-            include_str!("../../migrations/0033_backup_schedule.sql"),
-        ),
-        (
-            34_i64,
-            include_str!("../../migrations/0034_backup_schedule_next_due.sql"),
-        ),
-        (
-            35_i64,
-            include_str!("../../migrations/0035_account_import_provenance.sql"),
-        ),
-        (
-            36_i64,
-            include_str!("../../migrations/0036_notification_read_state.sql"),
-        ),
-        (
-            37_i64,
-            include_str!("../../migrations/0037_active_account_username_uniqueness.sql"),
-        ),
-        (
-            38_i64,
-            include_str!("../../migrations/0038_fresh_coin_20_candidate.sql"),
-        ),
-        (
-            39_i64,
-            include_str!("../../migrations/0039_account_session_history.sql"),
-        ),
-        (
-            40_i64,
-            include_str!("../../migrations/0040_pc_clock_difference.sql"),
-        ),
-        (
-            41_i64,
-            include_str!("../../migrations/0041_rejection_credits.sql"),
-        ),
-        (
-            42_i64,
-            include_str!("../../migrations/0042_pc_monitoring_incidents.sql"),
-        ),
-        (
-            43_i64,
-            include_str!("../../migrations/0043_pc_monitoring_suppressions.sql"),
-        ),
-        (
-            44_i64,
-            include_str!("../../migrations/0044_host_probe_coverage_close_reason.sql"),
-        ),
-        (
-            45_i64,
-            include_str!("../../migrations/0045_pc_guard_coverage_diagnostic.sql"),
-        ),
-        (
-            46_i64,
-            include_str!("../../migrations/0046_guard_recovered_close_reason.sql"),
-        ),
-        (
-            47_i64,
-            include_str!("../../migrations/0047_telegram_integration.sql"),
-        ),
-        (
-            48_i64,
-            include_str!("../../migrations/0048_telegram_outbox.sql"),
-        ),
-        (
-            49_i64,
-            include_str!("../../migrations/0049_telegram_delivery_batches.sql"),
-        ),
-        (
-            50_i64,
-            include_str!("../../migrations/0050_wheel_remaining_before_seconds.sql"),
-        ),
-        (
-            51_i64,
-            include_str!("../../migrations/0051_client_recovery_escalation.sql"),
-        ),
-        (
-            52_i64,
-            include_str!("../../migrations/0052_diagnostics_mode.sql"),
-        ),
-        (53_i64, include_str!("../../migrations/0053_telemetry.sql")),
-        (
-            54_i64,
-            include_str!("../../migrations/0054_onboarding_grace_defaults.sql"),
-        ),
-        (
-            55_i64,
-            include_str!("../../migrations/0055_attendance_foundation.sql"),
-        ),
-        (
-            56_i64,
-            include_str!("../../migrations/0056_attendance_earning.sql"),
-        ),
-        (
-            57_i64,
-            include_str!("../../migrations/0057_attendance_claims.sql"),
-        ),
-        (
-            58_i64,
-            include_str!("../../migrations/0058_attendance_reporting.sql"),
-        ),
-        (
-            59_i64,
-            include_str!("../../migrations/0059_wheel_password_confirmation.sql"),
-        ),
-        (
-            60_i64,
-            include_str!("../../migrations/0060_cash_collections.sql"),
-        ),
-        (
-            61_i64,
-            include_str!("../../migrations/0061_voucher_price_tier_default.sql"),
-        ),
-    ];
     let known_version = migrations.last().map(|(version, _)| *version).unwrap_or(0);
-    debug_assert_eq!(known_version, CURRENT_SCHEMA_VERSION);
     let applied_versions: Vec<i64> = sqlx::query_scalar(
         "SELECT version FROM _openpiso_migrations WHERE version != 0 ORDER BY version",
     )
@@ -1816,6 +1826,104 @@ mod tests {
             .execute(&pool)
             .await
             .is_err());
+        Ok(())
+    }
+
+    /// Installs at schema 63 already hold Cash Collections; migration 64
+    /// rebuilds that append-only table for Reseller Collections (ADR-0093).
+    #[tokio::test]
+    async fn reseller_collections_migration_keeps_existing_collections_append_only() -> AppResult<()>
+    {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        let backups = crate::test_utils::migration_backup_dir();
+        assert_eq!(MIGRATIONS[62].0, 63);
+        apply_migrations(&pool, backups.path(), &MIGRATIONS[..63]).await?;
+        sqlx::query(
+            "INSERT INTO cash_collections (id, kind, amount_cents, collected_at) VALUES
+               ('coin-1', 'coin_box', 500, '2026-01-02 03:04:05'),
+               ('cash-1', 'voucher_cash', 2500, '2026-02-03 04:05:06')",
+        )
+        .execute(&pool)
+        .await?;
+
+        run_migrations(&pool, backups.path()).await?;
+
+        let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _openpiso_migrations")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        type Row = (String, String, i64, String, Option<String>, Option<String>);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, kind, amount_cents, collected_at, reseller_id, note
+                 FROM cash_collections ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            rows,
+            [
+                (
+                    "cash-1".to_owned(),
+                    "voucher_cash".to_owned(),
+                    2500,
+                    "2026-02-03 04:05:06".to_owned(),
+                    None,
+                    None
+                ),
+                (
+                    "coin-1".to_owned(),
+                    "coin_box".to_owned(),
+                    500,
+                    "2026-01-02 03:04:05".to_owned(),
+                    None,
+                    None
+                ),
+            ]
+        );
+        for refused in [
+            "UPDATE cash_collections SET amount_cents = 1 WHERE id = 'coin-1'",
+            "DELETE FROM cash_collections WHERE id = 'coin-1'",
+        ] {
+            let error = sqlx::query(refused)
+                .execute(&pool)
+                .await
+                .expect_err("cash_collections stays append-only");
+            assert!(error.to_string().contains("append-only"), "{error}");
+        }
+
+        sqlx::query(
+            "INSERT INTO resellers (id, name, name_key) VALUES ('r1', 'Aling Nena', 'aling nena')",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO cash_collections (id, kind, amount_cents, reseller_id, note)
+             VALUES ('res-1', 'reseller', 500, 'r1', '1st payment')",
+        )
+        .execute(&pool)
+        .await?;
+        for refused in [
+            // A Reseller Collection names its Reseller; no other kind does.
+            "INSERT INTO cash_collections (id, kind, amount_cents) VALUES ('x1', 'reseller', 5)",
+            "INSERT INTO cash_collections (id, kind, amount_cents, reseller_id)
+             VALUES ('x2', 'coin_box', 5, 'r1')",
+            "INSERT INTO cash_collections (id, kind, amount_cents, reseller_id)
+             VALUES ('x3', 'reseller', 5, 'no-such-reseller')",
+            "INSERT INTO cash_collections (id, kind, amount_cents, reseller_id, note)
+             VALUES ('x4', 'reseller', 5, 'r1', '')",
+        ] {
+            assert!(
+                sqlx::query(refused).execute(&pool).await.is_err(),
+                "{refused}"
+            );
+        }
+        let violations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_check")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(violations, 0);
         Ok(())
     }
 

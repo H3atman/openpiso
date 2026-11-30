@@ -23,6 +23,7 @@ export type Route =
 const topLevelPages = [
   "dashboard",
   "vouchers",
+  "resellers",
   "adjustments",
   "transfers",
   "accounts",
