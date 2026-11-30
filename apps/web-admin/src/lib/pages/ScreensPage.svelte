@@ -4,8 +4,13 @@
   // screen as `[id length: u8][PC id][JPEG]`; the page reports its tiles on
   // screen up the same socket, and the Admin captures only those PCs. A
   // hidden tab reports none, which ends watching until it is shown again.
+  // Selecting a tile enlarges it: the grid is hidden, the page reports that
+  // PC as `enlarged`, and its Client captures at the enlarged tier (about
+  // 10 fps, 1280 px) until the owner goes back to the grid.
   // Watching lasts while this page is mounted.
+  import ArrowLeftIcon from "@lucide/svelte/icons/arrow-left";
   import { onMount } from "svelte";
+  import { Button } from "$lib/components/ui/button";
   import { getScreenTiles } from "$lib/api";
   import { screenTileReason } from "$lib/format";
   import type { ScreenTile } from "$lib/types";
@@ -19,14 +24,28 @@
   let frames = $state<Record<string, { url: string; at: number }>>({});
   let onScreenSince = $state<Record<string, number>>({});
   let now = $state(Date.now());
+  /** The enlarged PC and when it was opened, or null on the grid. */
+  let enlarged = $state<{ pcId: string; since: number } | null>(null);
+  let enlargedTile = $derived(tiles.find((tile) => tile.pc_id === enlarged?.pcId));
 
   let socket: WebSocket | undefined;
   let observer: IntersectionObserver | undefined;
 
   function report() {
     if (socket?.readyState !== WebSocket.OPEN) return;
-    const visible = document.hidden ? [] : Object.keys(onScreenSince);
-    socket.send(JSON.stringify({ visible }));
+    // The grid is hidden behind the enlarged view, so no tile is on screen.
+    const visible = document.hidden || enlarged ? [] : Object.keys(onScreenSince);
+    const pcId = document.hidden ? null : (enlarged?.pcId ?? null);
+    socket.send(JSON.stringify({ visible, enlarged: pcId }));
+  }
+
+  function enlarge(pcId: string | null) {
+    enlarged = pcId === null ? null : { pcId, since: Date.now() };
+    report();
+  }
+
+  function onKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape" && enlarged) enlarge(null);
   }
 
   /** Watch whether a tile is on screen; its PC id is in `data-pc`. */
@@ -96,6 +115,8 @@
   });
 </script>
 
+<svelte:window onkeydown={onKeydown} />
+
 <div class="space-y-4">
   {#if ended}
     <p class="text-sm text-muted-foreground">Screen Feed ended. Reload to watch again.</p>
@@ -103,7 +124,37 @@
   {#if loadError}
     <p class="text-sm text-destructive">Couldn't load the PCs: {loadError}</p>
   {/if}
-  <div class="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-4">
+  {#if enlarged}
+    {@const frame = frames[enlarged.pcId]}
+    {@const reason = enlargedTile
+      ? screenTileReason(enlargedTile.feed, frame?.at ?? null, enlarged.since, now)
+      : "Connecting…"}
+    <section class="space-y-2" data-enlarged={enlarged.pcId}>
+      <div class="flex items-center gap-2">
+        <Button variant="outline" size="sm" onclick={() => enlarge(null)}>
+          <ArrowLeftIcon />
+          Back to grid
+        </Button>
+        <h2 class="truncate text-sm font-medium">{enlargedTile?.name ?? enlarged.pcId}</h2>
+      </div>
+      <div class="relative aspect-video w-full overflow-hidden rounded-lg border bg-muted">
+        {#if reason === null && frame}
+          <img
+            src={frame.url}
+            alt="Screen Feed of {enlargedTile?.name ?? enlarged.pcId}"
+            class="absolute inset-0 h-full w-full object-contain"
+          />
+        {:else}
+          <p
+            class="absolute inset-0 flex items-center justify-center p-2 text-center text-sm text-muted-foreground"
+          >
+            {reason}
+          </p>
+        {/if}
+      </div>
+    </section>
+  {/if}
+  <div class="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-4" class:hidden={enlarged}>
     {#each tiles as tile (tile.pc_id)}
       {@const frame = frames[tile.pc_id]}
       {@const reason = screenTileReason(
@@ -117,7 +168,12 @@
         data-pc={tile.pc_id}
         use:observe
       >
-        <div class="relative aspect-video bg-muted">
+        <button
+          type="button"
+          class="relative block aspect-video w-full cursor-zoom-in bg-muted"
+          aria-label="Enlarge {tile.name}"
+          onclick={() => enlarge(tile.pc_id)}
+        >
           {#if reason === null && frame}
             <img
               src={frame.url}
@@ -131,7 +187,7 @@
               {reason}
             </p>
           {/if}
-        </div>
+        </button>
         <figcaption class="truncate px-2 py-1 text-xs">{tile.name}</figcaption>
       </figure>
     {/each}

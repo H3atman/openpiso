@@ -115,8 +115,8 @@ as a standard user) settled these for a plain desktop:
   after duplication opens is sometimes all black.
 - A grid frame (341x256 from 1024x768) is about 8.5 KB, and 4.8 KB for the
   mostly black shell. Grid capture cost the Client under 1% of one core. The
-  enlarged tier is unbuilt; the same screens encoded whole come to about 40 to
-  50 KB, far under the cap.
+  enlarged tier was not built at the trial; the same screens encoded whole come
+  to about 40 to 50 KB, far under the cap. It has not yet run on Windows.
 
 ## Rejected alternatives
 

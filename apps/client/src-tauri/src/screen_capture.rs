@@ -1,14 +1,15 @@
 //! Screen Monitoring capture session (ADR-0094).
 //!
-//! The Admin puts the wanted capture state (`off` or `grid`) on every event
-//! stream update and heartbeat response; [`follow`] records it. While it is
-//! `grid` the Client opens one outbound WebSocket to the Admin's
-//! `/api/screen/capture` (it opens no listener), and the Admin repeats the
-//! tier or says `off` down that socket. While told `grid`, a capture thread
-//! takes the next frame from a [`FrameSource`], shrinks it to about 480 px
-//! wide, encodes it as JPEG, and the socket sends it as one binary Screen
-//! Frame. Capture stops on `off`, from either path, and when the socket
-//! drops. Nothing is written to disk. There is no Client UI.
+//! The Admin puts the wanted capture state (`off`, `grid`, or `enlarged`) on
+//! every event stream update and heartbeat response; [`follow`] records it.
+//! While it is not `off` the Client opens one outbound WebSocket to the
+//! Admin's `/api/screen/capture` (it opens no listener), and the Admin tells
+//! the tier, again on every change, or says `off` down that socket. A capture
+//! thread takes the next frame from a [`FrameSource`] at the told tier's rate,
+//! shrinks it to the tier's width, encodes it as JPEG, and the socket sends it
+//! as one binary Screen Frame; a tier change keeps the socket. Capture stops
+//! on `off`, from either path, and when the socket drops. Nothing is written
+//! to disk. There is no Client UI.
 
 // Only Windows has a frame source, so off Windows the session is unused.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -16,7 +17,7 @@
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex, PoisonError,
     },
     time::{Duration, Instant},
 };
@@ -28,9 +29,6 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
 use crate::{client_connection::IdentityMac, state::SharedState};
 
-/// Grid tier: about 2 fps, about 480 px wide.
-const GRID_INTERVAL: Duration = Duration::from_millis(500);
-const GRID_WIDTH: u32 = 480;
 const JPEG_QUALITY: u8 = 70;
 /// Pause before reopening a capture socket that dropped while still wanted.
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
@@ -41,9 +39,22 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 #[serde(rename_all = "snake_case")]
 pub enum ScreenCapture {
     Grid,
+    Enlarged,
     #[default]
     #[serde(other)]
     Off,
+}
+
+impl ScreenCapture {
+    /// The frame interval and widest frame of a tier, or `None` for `off`.
+    /// Grid: about 2 fps at 480 px; enlarged: about 10 fps at 1280 px.
+    fn pace(self) -> Option<(Duration, u32)> {
+        match self {
+            Self::Off => None,
+            Self::Grid => Some((Duration::from_millis(500), 480)),
+            Self::Enlarged => Some((Duration::from_millis(100), 1280)),
+        }
+    }
 }
 
 /// Record the wanted state from an event stream update or heartbeat.
@@ -134,7 +145,7 @@ async fn connect(server_url: &str, mac: &IdentityMac) -> Result<Socket, String> 
     Ok(socket)
 }
 
-/// Send frames while the Admin says `grid` on the socket, until either path
+/// Send frames at the tier the Admin tells on the socket, until either path
 /// says `off` or the socket ends; then stop the capture thread.
 async fn capture_while_connected<S, F>(
     socket: Socket,
@@ -144,14 +155,14 @@ async fn capture_while_connected<S, F>(
     S: FrameSource + 'static,
     F: Fn() -> Result<S, String> + Send + 'static,
 {
-    let capturing = Arc::new(AtomicBool::new(false));
+    let tier = Arc::new(Mutex::new(ScreenCapture::Off));
     let stop = Arc::new(AtomicBool::new(false));
     // Capacity 1: a frame the socket has not taken yet is replaced by skipping
     // the next one, so nothing queues behind a slow link.
     let (frames_tx, mut frames) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
     {
-        let (capturing, stop) = (capturing.clone(), stop.clone());
-        std::thread::spawn(move || capture_loop(open_source, &capturing, &stop, &frames_tx));
+        let (tier, stop) = (tier.clone(), stop.clone());
+        std::thread::spawn(move || capture_loop(open_source, &tier, &stop, &frames_tx));
     }
 
     let (mut write, mut read) = socket.split();
@@ -164,8 +175,10 @@ async fn capture_while_connected<S, F>(
                 }
             }
             message = read.next() => match message {
-                Some(Ok(Message::Text(tier))) => match tier.as_str() {
-                    "grid" => capturing.store(true, Ordering::Relaxed),
+                Some(Ok(Message::Text(told))) => match serde_json::from_value(told.as_str().into()) {
+                    Ok(told @ (ScreenCapture::Grid | ScreenCapture::Enlarged)) => {
+                        *tier.lock().unwrap_or_else(PoisonError::into_inner) = told;
+                    }
                     _ => break,
                 },
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -181,11 +194,12 @@ async fn capture_while_connected<S, F>(
     stop.store(true, Ordering::Relaxed);
 }
 
-/// The blocking capture thread. Opens the source only while capturing and
-/// drops it as soon as capture is off or the session stops.
+/// The blocking capture thread, paced by the told tier. Opens the source
+/// only while capturing and drops it as soon as capture is off or the
+/// session stops.
 fn capture_loop<S, F>(
     open_source: F,
-    capturing: &AtomicBool,
+    tier: &Mutex<ScreenCapture>,
     stop: &AtomicBool,
     frames: &tokio::sync::mpsc::Sender<Vec<u8>>,
 ) where
@@ -194,11 +208,12 @@ fn capture_loop<S, F>(
 {
     let mut source: Option<S> = None;
     while !stop.load(Ordering::Relaxed) {
-        if !capturing.load(Ordering::Relaxed) {
+        let pace = tier.lock().unwrap_or_else(PoisonError::into_inner).pace();
+        let Some((interval, max_width)) = pace else {
             source = None;
             std::thread::sleep(Duration::from_millis(200));
             continue;
-        }
+        };
         let started = Instant::now();
         if source.is_none() {
             match open_source() {
@@ -207,7 +222,10 @@ fn capture_loop<S, F>(
             }
         }
         if let Some(active) = source.as_mut() {
-            match active.next_frame().and_then(encode_grid) {
+            match active
+                .next_frame()
+                .and_then(|frame| encode(frame, max_width))
+            {
                 Ok(jpeg) => {
                     let _ = frames.try_send(jpeg);
                 }
@@ -217,30 +235,46 @@ fn capture_loop<S, F>(
                 }
             }
         }
-        std::thread::sleep(GRID_INTERVAL.saturating_sub(started.elapsed()));
+        std::thread::sleep(interval.saturating_sub(started.elapsed()));
     }
 }
 
-/// Shrink by an integer box filter to at most [`GRID_WIDTH`] wide and encode
+/// Shrink by averaging each output pixel's source box to at most
+/// `max_width` wide (never enlarging), keeping the aspect ratio, and encode
 /// as JPEG.
-fn encode_grid(frame: &Frame) -> Result<Vec<u8>, String> {
-    let step = frame.width.div_ceil(GRID_WIDTH).max(1) as usize;
-    let source_width = frame.width as usize;
-    let (width, height) = (source_width / step, frame.height as usize / step);
-    let samples = (step * step) as u32;
+fn encode(frame: &Frame, max_width: u32) -> Result<Vec<u8>, String> {
+    let (source_width, source_height) = (frame.width as usize, frame.height as usize);
+    let width = source_width.min(max_width as usize);
+    let height = source_height * width / source_width.max(1);
+    if width == source_width {
+        return jpeg(
+            &frame.bgra,
+            frame.width,
+            frame.height,
+            jpeg_encoder::ColorType::Bgra,
+        );
+    }
+    // The source span `[start, end)` behind output index `i` of `out`.
+    let span = |i: usize, out: usize, source: usize| {
+        let start = i * source / out;
+        start..((i + 1) * source / out).max(start + 1)
+    };
     let mut rgb = Vec::with_capacity(width * height * 3);
     for y in 0..height {
+        let rows = span(y, height, source_height);
         for x in 0..width {
+            let columns = span(x, width, source_width);
             let (mut red, mut green, mut blue) = (0u32, 0u32, 0u32);
-            for dy in 0..step {
-                let row = (y * step + dy) * source_width * 4;
-                for dx in 0..step {
-                    let pixel = row + (x * step + dx) * 4;
-                    blue += u32::from(frame.bgra[pixel]);
-                    green += u32::from(frame.bgra[pixel + 1]);
-                    red += u32::from(frame.bgra[pixel + 2]);
+            for row in rows.clone() {
+                let line = &frame.bgra[(row * source_width + columns.start) * 4
+                    ..(row * source_width + columns.end) * 4];
+                for [b, g, r, _] in line.as_chunks::<4>().0 {
+                    blue += u32::from(*b);
+                    green += u32::from(*g);
+                    red += u32::from(*r);
                 }
             }
+            let samples = (rows.len() * columns.len()) as u32;
             rgb.extend([
                 (red / samples) as u8,
                 (green / samples) as u8,
@@ -248,12 +282,26 @@ fn encode_grid(frame: &Frame) -> Result<Vec<u8>, String> {
             ]);
         }
     }
+    jpeg(
+        &rgb,
+        width as u32,
+        height as u32,
+        jpeg_encoder::ColorType::Rgb,
+    )
+}
+
+fn jpeg(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    color: jpeg_encoder::ColorType,
+) -> Result<Vec<u8>, String> {
     let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) else {
         return Err("frame too large to encode".to_owned());
     };
     let mut jpeg = Vec::new();
     jpeg_encoder::Encoder::new(&mut jpeg, JPEG_QUALITY)
-        .encode(&rgb, width, height, jpeg_encoder::ColorType::Rgb)
+        .encode(pixels, width, height, color)
         .map_err(|error| error.to_string())?;
     Ok(jpeg)
 }
@@ -585,5 +633,146 @@ mod tests {
         assert!(matches!(refused, Err(tungstenite::Error::Http(_))));
 
         session.abort();
+    }
+
+    /// A TCP forwarder to `target` that counts the connections through it.
+    async fn counting_proxy(target: String) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("proxy bind");
+        let url = format!("http://{}", listener.local_addr().expect("proxy addr"));
+        let opened = Arc::new(AtomicUsize::new(0));
+        let count = opened.clone();
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let target = target.clone();
+                tokio::spawn(async move {
+                    let mut outbound = tokio::net::TcpStream::connect(target)
+                        .await
+                        .expect("proxy connect");
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                });
+            }
+        });
+        (url, opened)
+    }
+
+    /// A baseline JPEG's width, from its SOF0 header.
+    fn jpeg_width(jpeg: &[u8]) -> u16 {
+        let at = jpeg
+            .windows(2)
+            .position(|marker| marker == [0xFF, 0xC0])
+            .expect("SOF0 marker");
+        u16::from_be_bytes([jpeg[at + 7], jpeg[at + 8]])
+    }
+
+    async fn report(viewer: &mut Socket, enlarged: Option<&str>) {
+        let visible: &[&str] = if enlarged.is_some() { &[] } else { &["pc-01"] };
+        let report = serde_json::json!({ "visible": visible, "enlarged": enlarged });
+        viewer
+            .send(Message::Text(report.to_string().into()))
+            .await
+            .expect("report should send");
+    }
+
+    /// Wait for a frame `width` wide, then the widths of every frame over
+    /// two seconds, acknowledging each as the page does.
+    async fn widths_at(viewer: &mut Socket, width: u16) -> Vec<u16> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = next_frame(viewer).await;
+                ack(viewer).await;
+                if jpeg_width(&frame[6..]) == width {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("a frame of the new width should arrive");
+        let mut widths = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let frame = next_frame(viewer).await;
+                widths.push(jpeg_width(&frame[6..]));
+                ack(viewer).await;
+            }
+        })
+        .await;
+        widths
+    }
+
+    async fn ack(viewer: &mut Socket) {
+        viewer
+            .send(Message::Text(r#"{"ack":"pc-01"}"#.into()))
+            .await
+            .expect("ack should send");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn capture_session_changes_tier_on_its_open_socket() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        assert!(admin.set_enabled(true).await.status().is_success());
+        let shared = Arc::new(SharedState::default());
+        let api = admin.api_url.trim_start_matches("http://").to_owned();
+        let (proxy_url, sockets_opened) = counting_proxy(api).await;
+        shared.config.write().await.server_url = proxy_url;
+        let session = tokio::spawn(run_with(
+            shared.clone(),
+            Some(ScreenMonitoringFixture::MAC.to_owned()),
+            || {
+                Ok(FakeSource {
+                    frame: Frame {
+                        width: 1280,
+                        height: 720,
+                        bgra: vec![128; 1280 * 720 * 4],
+                    },
+                    taken: Arc::default(),
+                })
+            },
+        ));
+
+        let mut viewer = open_viewer(&admin).await;
+        assert_eq!(
+            heartbeat_until(&admin, &shared, ScreenCapture::Grid).await,
+            ScreenCapture::Grid
+        );
+        let grid = widths_at(&mut viewer, 480).await;
+
+        report(&mut viewer, Some("pc-01")).await;
+        assert_eq!(
+            heartbeat_until(&admin, &shared, ScreenCapture::Enlarged).await,
+            ScreenCapture::Enlarged
+        );
+        let enlarged = widths_at(&mut viewer, 1280).await;
+
+        report(&mut viewer, None).await;
+        assert_eq!(
+            heartbeat_until(&admin, &shared, ScreenCapture::Grid).await,
+            ScreenCapture::Grid
+        );
+        let back = widths_at(&mut viewer, 480).await;
+        session.abort();
+
+        // Grid: about 2 fps at 480 px; enlarged: about 10 fps at 1280 px. An
+        // unoptimized 1280 px encode takes most of the 100 ms interval, so the
+        // enlarged floor leaves room for a loaded test machine.
+        assert!(
+            grid.iter().all(|&w| w == 480) && (3..=5).contains(&grid.len()),
+            "{grid:?}"
+        );
+        assert!(
+            enlarged.iter().all(|&w| w == 1280) && (12..=21).contains(&enlarged.len()),
+            "{enlarged:?}"
+        );
+        assert!(
+            back.iter().all(|&w| w == 480) && (3..=5).contains(&back.len()),
+            "{back:?}"
+        );
+        assert_eq!(
+            sockets_opened.load(Ordering::SeqCst),
+            1,
+            "one capture socket throughout"
+        );
     }
 }

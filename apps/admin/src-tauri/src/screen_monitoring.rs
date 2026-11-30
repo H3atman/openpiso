@@ -1,14 +1,15 @@
 //! Screen Monitoring relay (ADR-0094).
 //!
 //! A shop-wide switch in Settings, off by default, gates everything. While it
-//! is on, a PC is wanted at `grid` exactly while some open Screens page
-//! reports that PC's tile on screen; otherwise `off`. The wanted state rides
+//! is on, a PC is wanted at `enlarged` while some open Screens page has it
+//! enlarged, else at `grid` while some page reports its tile on screen, else
+//! `off`: each PC captures once, at the highest tier any viewer wants. The wanted state rides
 //! on every per-PC event stream update and every heartbeat response
 //! ([`ScreenFeeds::wanted`]). A Client told `grid` opens a capture socket on
-//! `:3210`, is told the tier or `off` down it, and sends Screen Frames up as
+//! `:3210`, is told the tier (again on every change) or `off` down it, and sends Screen Frames up as
 //! binary JPEG messages. The Screens page lists its tiles from
 //! `GET /web-admin/screens`, holds one viewer socket on `:8080`, reports its
-//! tiles on screen up it, and receives those PCs' frames, each prefixed with
+//! tiles on screen and its enlarged PC up it, and receives those PCs' frames, each prefixed with
 //! its PC id.
 //!
 //! Screen Frames live only in this process's memory, in a small broadcast
@@ -62,12 +63,13 @@ const SESSION_RECHECK: Duration = Duration::from_secs(1);
 const MAX_VISIBLE_TILES: usize = 512;
 
 /// The capture state the Admin wants from a PC. Serialized on the event
-/// stream and heartbeat as `screen_capture`; the enlarged tier comes later.
+/// stream and heartbeat as `screen_capture`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreenCapture {
     Off,
     Grid,
+    Enlarged,
 }
 
 impl ScreenCapture {
@@ -75,26 +77,29 @@ impl ScreenCapture {
         match self {
             Self::Off => "off",
             Self::Grid => "grid",
+            Self::Enlarged => "enlarged",
         }
     }
 
     /// The shortest gap the Admin accepts between two frames at this tier,
     /// or `None` when it wants no frames. Below the nominal interval (grid:
-    /// 2 fps, 500 ms) so a Client's jitter is not thinned away.
+    /// 2 fps, 500 ms; enlarged: 10 fps, 100 ms) so a Client's jitter is not
+    /// thinned away.
     fn min_frame_gap(self) -> Option<Duration> {
         match self {
             Self::Off => None,
             Self::Grid => Some(Duration::from_millis(400)),
+            Self::Enlarged => Some(Duration::from_millis(80)),
         }
     }
 }
 
-/// Who is watching what: the switch and each open viewer's tiles on screen.
+/// Who is watching what: the switch and what each open viewer reported.
 #[derive(Default)]
 struct Watching {
     enabled: bool,
     next_viewer: u64,
-    viewers: HashMap<u64, HashSet<String>>,
+    viewers: HashMap<u64, VisibilityReport>,
 }
 
 /// The wanted state of the whole shop, republished on every change.
@@ -102,11 +107,14 @@ struct Watching {
 struct Wanted {
     enabled: bool,
     grid: BTreeSet<String>,
+    enlarged: BTreeSet<String>,
 }
 
 impl Wanted {
     fn capture(&self, pc_id: &str) -> ScreenCapture {
-        if self.grid.contains(pc_id) {
+        if self.enlarged.contains(pc_id) {
+            ScreenCapture::Enlarged
+        } else if self.grid.contains(pc_id) {
             ScreenCapture::Grid
         } else {
             ScreenCapture::Off
@@ -201,14 +209,16 @@ impl ScreenFeeds {
     fn update<T>(&self, change: impl FnOnce(&mut Watching) -> T) -> T {
         let mut watching = self.watching.lock().unwrap_or_else(PoisonError::into_inner);
         let result = change(&mut watching);
-        let next = Wanted {
+        let mut next = Wanted {
             enabled: watching.enabled,
-            grid: if watching.enabled {
-                watching.viewers.values().flatten().cloned().collect()
-            } else {
-                BTreeSet::new()
-            },
+            ..Wanted::default()
         };
+        if watching.enabled {
+            for report in watching.viewers.values() {
+                next.grid.extend(report.visible.iter().cloned());
+                next.enlarged.extend(report.enlarged.iter().cloned());
+            }
+        }
         self.wanted
             .send_if_modified(|wanted| std::mem::replace(wanted, next.clone()) != next);
         result
@@ -488,10 +498,21 @@ enum ViewerMessage {
     Ack(Acknowledgement),
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VisibilityReport {
     visible: HashSet<String>,
+    /// The PC the page shows enlarged, if any; watched whether or not its
+    /// tile is also on screen.
+    #[serde(default)]
+    enlarged: Option<String>,
+}
+
+impl VisibilityReport {
+    /// Every PC this viewer is watching, at either tier.
+    fn watched(&self) -> HashSet<String> {
+        self.visible.iter().chain(&self.enlarged).cloned().collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -527,7 +548,7 @@ impl Outbox {
         self.offer(pc_id.to_owned(), jpeg)
     }
 
-    /// Forget PCs no longer on screen.
+    /// Forget PCs no longer watched.
     fn keep_only(&mut self, visible: &HashSet<String>) {
         self.unacknowledged.retain(|pc_id| visible.contains(pc_id));
         self.newest.retain(|pc_id, _| visible.contains(pc_id));
@@ -545,8 +566,8 @@ fn tagged(pc_id: &str, jpeg: &[u8]) -> Option<Message> {
     Some(Message::Binary(message.into()))
 }
 
-/// Forward the Screen Frames of the PCs whose tiles this viewer has on
-/// screen, newest first by acknowledgement ([`Outbox`]), until the viewer
+/// Forward the Screen Frames of the PCs this viewer watches (tiles on screen
+/// and the enlarged PC), newest first by acknowledgement ([`Outbox`]), until the viewer
 /// leaves, sends something that is not a [`ViewerMessage`], the switch goes
 /// off, or its Owner Session ends. Sends are awaited, so nothing queues
 /// behind a slow page. Nothing the page sends counts as human input.
@@ -562,11 +583,11 @@ async fn relay_viewer(
         watching.next_viewer += 1;
         watching
             .viewers
-            .insert(watching.next_viewer, HashSet::new());
+            .insert(watching.next_viewer, VisibilityReport::default());
         watching.next_viewer
     });
     let _guard = ViewerGuard(feeds.clone(), id);
-    let mut visible = HashSet::new();
+    let mut watched = HashSet::new();
     let mut outbox = Outbox::default();
     let mut session_check = tokio::time::interval(SESSION_RECHECK);
     loop {
@@ -585,7 +606,7 @@ async fn relay_viewer(
                 None
             }
             frame = frames.recv() => match frame {
-                Ok((pc_id, jpeg)) if visible.contains(&pc_id) => outbox.offer(pc_id, jpeg),
+                Ok((pc_id, jpeg)) if watched.contains(&pc_id) => outbox.offer(pc_id, jpeg),
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => None,
                 Err(broadcast::error::RecvError::Closed) => return,
             },
@@ -595,10 +616,10 @@ async fn relay_viewer(
                         Ok(ViewerMessage::Visible(report))
                             if report.visible.len() <= MAX_VISIBLE_TILES =>
                         {
-                            visible = report.visible;
-                            outbox.keep_only(&visible);
+                            watched = report.watched();
+                            outbox.keep_only(&watched);
                             feeds.update(|watching| {
-                                watching.viewers.insert(id, visible.clone());
+                                watching.viewers.insert(id, report);
                             });
                             None
                         }
@@ -1514,6 +1535,159 @@ mod tests {
                 .all(|(table, ..)| table == "audit_log" || table == "settings"),
             "{grown:?}"
         );
+    }
+
+    /// Report the tiles on screen and the enlarged PC, as the Screens page does.
+    async fn enlarge(viewer: &mut Ws, pc_ids: &[&str], enlarged: Option<&str>) {
+        let report = serde_json::json!({ "visible": pc_ids, "enlarged": enlarged }).to_string();
+        viewer
+            .send(tungstenite::Message::Text(report.into()))
+            .await
+            .expect("visibility report should send");
+    }
+
+    /// Send `pc-01` frames at `fps` for `window` from a background task while
+    /// the viewer acknowledges each at once; the frames it received.
+    async fn relayed_at(
+        viewer: &mut Ws,
+        capture: Ws,
+        fps: u64,
+        window: Duration,
+    ) -> (Vec<String>, Ws) {
+        let sender = tokio::spawn(async move {
+            let mut capture = capture;
+            let deadline = tokio::time::Instant::now() + window;
+            let mut n = 0;
+            while tokio::time::Instant::now() < deadline {
+                send_frames(&mut capture, [format!("frame {n}")]).await;
+                n += 1;
+                tokio::time::sleep(Duration::from_millis(1000 / fps)).await;
+            }
+            capture
+        });
+        let mut received = Vec::new();
+        let _ = tokio::time::timeout(window + Duration::from_millis(100), async {
+            while let Some(Ok(message)) = viewer.next().await {
+                if let tungstenite::Message::Binary(frame) = message {
+                    received.push(String::from_utf8_lossy(&frame[6..]).into_owned());
+                    ack(viewer, "pc-01").await;
+                }
+            }
+        })
+        .await;
+        (received, sender.await.expect("sender"))
+    }
+
+    #[tokio::test]
+    async fn enlarging_a_tile_wants_that_pc_enlarged_at_the_enlarged_rate_until_back_to_grid() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        let [pc01, pc02, _] = ScreenMonitoringFixture::MACS;
+        let (mut viewer, mut capture01, _capture02) = watching_two(&admin).await;
+        let mut stream = EventStream::open(&admin).await;
+
+        // The owner opens pc-01: the grid is hidden behind the enlarged view.
+        enlarge(&mut viewer, &[], Some("pc-01")).await;
+        let told_enlarged = told(&mut capture01).await;
+        let wanted_enlarged = [
+            wanted_soon(&admin, pc01, "enlarged").await,
+            wanted_soon(&admin, pc02, "off").await,
+        ];
+        let streamed = stream.until("enlarged").await;
+        transcript.note("enlarged pc-01: capture socket told", &told_enlarged);
+        transcript.note("enlarged pc-01: pc-01, pc-02", &wanted_enlarged);
+        transcript.note("enlarged pc-01: stream events until enlarged", streamed);
+        assert_eq!(told_enlarged.as_deref(), Some("enlarged"));
+        assert_eq!(wanted_enlarged, ["enlarged", "off"]);
+
+        // 20 fps for 2 s: about 10 fps get through.
+        let (enlarged, mut capture01) =
+            relayed_at(&mut viewer, capture01, 20, Duration::from_secs(2)).await;
+        transcript.note("enlarged: 20 fps for 2 s, frames relayed", enlarged.len());
+        assert!((16..=24).contains(&enlarged.len()), "{enlarged:?}");
+
+        // Back to the grid: pc-01 drops to the grid tier and rate.
+        enlarge(&mut viewer, &["pc-01", "pc-02"], None).await;
+        let told_grid = told(&mut capture01).await;
+        let wanted_grid = [
+            wanted_soon(&admin, pc01, "grid").await,
+            wanted_soon(&admin, pc02, "grid").await,
+        ];
+        transcript.note("back to grid: capture socket told", &told_grid);
+        transcript.note("back to grid: pc-01, pc-02", &wanted_grid);
+        assert_eq!(told_grid.as_deref(), Some("grid"));
+        assert_eq!(wanted_grid, ["grid", "grid"]);
+        let (grid, _capture01) =
+            relayed_at(&mut viewer, capture01, 20, Duration::from_secs(2)).await;
+        transcript.note("grid: 20 fps for 2 s, frames relayed", grid.len());
+        transcript.write("enlarged-tier");
+        assert!((3..=6).contains(&grid.len()), "{grid:?}");
+    }
+
+    #[tokio::test]
+    async fn one_enlarged_capture_feeds_every_viewer_and_drops_to_grid_when_its_enlarger_leaves() {
+        let admin = spawn_screen_monitoring_fixture().await;
+        let mut transcript = Transcript::default();
+        let [pc01, ..] = ScreenMonitoringFixture::MACS;
+        assert!(admin.set_enabled(true).await.status().is_success());
+        let mut on_grid = open_viewer(&admin).await.expect("grid viewer should open");
+        show(&mut on_grid, &["pc-01"]).await;
+        assert_eq!(wanted_soon(&admin, pc01, "grid").await, "grid");
+        let mut capture01 = open_capture_as(&admin, pc01).await.expect("pc-01 capture");
+        assert_eq!(told(&mut capture01).await.as_deref(), Some("grid"));
+
+        // A second browser enlarges pc-01: the one socket is told the higher tier.
+        let mut enlarging = open_viewer(&admin)
+            .await
+            .expect("second viewer should open");
+        enlarge(&mut enlarging, &[], Some("pc-01")).await;
+        let told_enlarged = told(&mut capture01).await;
+        let second_socket = open_capture_as(&admin, pc01).await.err();
+        transcript.note("second viewer enlarged pc-01: capture told", &told_enlarged);
+        transcript.note(
+            "a second capture socket for pc-01 refused with",
+            second_socket,
+        );
+        assert_eq!(told_enlarged.as_deref(), Some("enlarged"));
+        assert_eq!(wanted_soon(&admin, pc01, "enlarged").await, "enlarged");
+        assert_eq!(second_socket, Some(409));
+
+        // Both viewers get the same frame from the one capture.
+        send_frames(&mut capture01, ["pc-01 shared".to_owned()]).await;
+        let both = [
+            next_frame(&mut on_grid).await,
+            next_frame(&mut enlarging).await,
+        ];
+        transcript.note(
+            "frame received by the grid viewer and the enlarging viewer",
+            both.iter()
+                .map(|f| String::from_utf8_lossy(f).into_owned())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            both,
+            [
+                b"\x05pc-01pc-01 shared".to_vec(),
+                b"\x05pc-01pc-01 shared".to_vec()
+            ]
+        );
+
+        // The enlarging viewer leaves: back to grid, the grid viewer still fed.
+        enlarging.close(None).await.expect("viewer should close");
+        let told_after = told(&mut capture01).await;
+        let wanted_after = wanted_soon(&admin, pc01, "grid").await;
+        ack(&mut on_grid, "pc-01").await;
+        // Past the grid tier's frame gap since the shared frame.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        send_frames(&mut capture01, ["pc-01 after".to_owned()]).await;
+        let after = frames_within(&mut on_grid, Duration::from_millis(300)).await;
+        transcript.note("enlarger left: capture told", &told_after);
+        transcript.note("enlarger left: pc-01 wanted", &wanted_after);
+        transcript.note("enlarger left: grid viewer received", &after);
+        transcript.write("enlarged-shared");
+        assert_eq!(told_after.as_deref(), Some("grid"));
+        assert_eq!(wanted_after, "grid");
+        assert_eq!(after, ["pc-01pc-01 after"]);
     }
 
     #[tokio::test]

@@ -17,12 +17,20 @@
 # recovers when its frames resume, and at 360 px the grid is two per row with
 # no horizontal scroll. Screenshots: screens-grid-desktop, screens-reasons,
 # screens-scrolled, screens-recovered, screens-grid-phone.
+# Enlarged (#57): pc-01..pc-03 stand-ins feeding every 100 ms (480 px JPEG at
+# grid, 1280 px at enlarged) and a stand-in viewer (screen-monitoring-viewer.ts)
+# watching pc-01 on its grid. The real page enlarges pc-01: pc-01 is wanted
+# enlarged, the rest of the page's tiles off, and the one capture socket is
+# told the new tier (never reopened); both viewers get pc-01's 1280 px frames
+# at about 10 fps. Back to the grid, and the enlarging page leaving, both drop
+# pc-01 to grid while the stand-in viewer still watches it. Screenshots:
+# screens-enlarged-desktop, screens-enlarged-phone (full width at 360 px),
+# screens-back-to-grid.
 # Slow page (#58): the real Screens page made deliberately slow (200 ms busy
-# per frame) against pc-01 feeding at 10 fps. Acknowledgement keeps the frame
-# age when shown flat and well under a second instead of a growing backlog.
-# Minimizing the window hides the tab: pc-01 goes off and no frames arrive;
-# restoring it resumes watching. At the grid tier the Admin thins its 10 fps
-# to about 2.5 fps (#59), so this is no longer a stress run until #57.
+# per frame) with pc-01 enlarged, feeding 1280 px frames at 10 fps.
+# Acknowledgement keeps the frame age when shown flat and well under a second
+# instead of a growing backlog. Minimizing the window hides the tab: pc-01 goes
+# off and no frames arrive; restoring it resumes the enlarged view.
 # Guards (#59, screen-monitoring-guards.ts): an impostor posing as pc-01 is
 # refused (409) while pc-01 keeps feeding; a squatter holding pc-04 gets the
 # real pc-04 refused; 20 fps from pc-02 reaches the viewer at about the grid
@@ -177,11 +185,63 @@ for reason in "Client needs update" "Offline"; do
     echo "FAIL grid lacks $reason" >&2; failures=$((failures + 1)); fi
 done
 
-# --- Slow page (#58): newest frame wins, by acknowledgement.
+# --- Enlarged (#57): one capture at the highest tier, fanned out to every viewer.
+big="$out/enlarged"
+mkdir -p "$big"
+enlarged_frame="$big/frame-1280.jpg"
+magick -size 1280x720 gradient:darkgreen-gold -gravity center -pointsize 72 -fill white \
+  -annotate 0 "PC 01 enlarged, 1280 px" -quality 70 "$enlarged_frame"
+jq -n --arg mac "$mac" '[{pc_id: "pc-01", mac: $mac, role: "feed"},
+  {pc_id: "pc-02", mac: "02:00:00:00:56:02", role: "feed"}, {pc_id: "pc-03", mac: "02:00:00:00:56:03", role: "feed"}]' \
+  >"$big/fleet.json"
+bun "$here/screen-monitoring-grid.ts" "$big" "$frame" "$big/fleet.json" 100 "$enlarged_frame" >"$big/fleet.log" 2>&1 &
+big_fleet=$!
+bun "$here/screen-monitoring-viewer.ts" "$big" "$cookie" pc-01 >"$big/viewer.log" 2>&1 &
+big_viewer=$!
+big_wanted() { echo "out=\$out/enlarged await_wanted '$1'"; }
+enlarged_img="document.querySelector('[data-enlarged=\"pc-01\"] img')"
+if bun "$shot" "$jar" goto /admin/screens wait "PC 03" until "$(tile_img pc-01)" \
+  run "$(big_wanted '."pc-01" == "grid" and ."pc-02" == "grid"')" \
+  click '[data-pc="pc-01"] button' until "$enlarged_img?.naturalWidth === 1280" \
+  run "$(big_wanted '."pc-01" == "enlarged" and ."pc-02" == "off"')" run "sleep 3" \
+  shot screens-enlarged-desktop text screens-enlarged-desktop \
+  viewport 360x780 until "document.documentElement.scrollWidth <= window.innerWidth
+    && document.querySelector('[data-enlarged] img').getBoundingClientRect().width >= window.innerWidth - 48" \
+  shot screens-enlarged-phone viewport 1280x1500 \
+  click '[data-enlarged] button' until "!document.querySelector('[data-enlarged]') && $(tile_img pc-01)" \
+  run "$(big_wanted '."pc-01" == "grid" and ."pc-02" == "grid"')" shot screens-back-to-grid \
+  click '[data-pc="pc-01"] button' until "$enlarged_img" run "$(big_wanted '."pc-01" == "enlarged"')" \
+  goto /admin run "$(big_wanted '."pc-01" == "grid" and ."pc-02" == "off"')" run "sleep 1" \
+  >"$big/shot.log" 2>&1; then
+  echo "ok   real Screens page: enlarged pc-01 at 1280 px, phone width, back to grid, page left"
+else
+  echo "FAIL enlarged Screens page run ($big/shot.log)" >&2; cat "$big/shot.log" >&2; failures=$((failures + 1))
+fi
+touch "$big/fleet.stop" "$big/viewer.stop"
+wait "$big_fleet" "$big_viewer"
+enlarged_bytes=$(( $(stat -c %s "$enlarged_frame") ))
+jq --argjson big "$enlarged_bytes" '[.frames[] | select(.pc_id == "pc-01")] as $f
+  | ($f | map(select(.bytes == $big))) as $e
+  | [range(1; $e | length) | $e[.].at - $e[. - 1].at | select(. < 1000)] as $gaps
+  | {closed_early, pc_01_frames: ($f | length), enlarged_frames: ($e | length),
+     grid_frames: ($f | map(select(.bytes != $big)) | length),
+     enlarged_median_gap_ms: ($gaps | sort | .[length / 2 | floor])}' "$big/viewer.json" >"$big/viewer-summary.json"
+cat "$big/viewer-summary.json"
+check "enlarged: one capture socket for pc-01, told each tier change on it" "$big/grid-fleet.json" \
+  '.["pc-01"].capture_opens == 1 and .["pc-01"].socket_told == ["grid", "enlarged", "grid", "enlarged", "grid"]'
+check "enlarged: pc-01 wanted grid, enlarged, grid, enlarged, grid; pc-02 off while enlarged" "$big/grid-fleet.json" \
+  '.["pc-01"].transitions == ["grid", "enlarged", "grid", "enlarged", "grid"] and (.["pc-02"].transitions | index("off")) != null'
+check "enlarged: the grid viewer got pc-01's 1280 px frames at about 10 fps, and grid frames around them" \
+  "$big/viewer-summary.json" \
+  '.closed_early == false and .enlarged_frames >= 25 and .enlarged_median_gap_ms >= 80 and .enlarged_median_gap_ms <= 130 and .grid_frames >= 2'
+if grep -q "Back to grid" "$out/screens-enlarged-desktop.txt"; then echo "ok   enlarged view offers Back to grid"; else
+  echo "FAIL enlarged view lacks Back to grid" >&2; failures=$((failures + 1)); fi
+
+# --- Slow page (#58): newest frame wins, by acknowledgement, at the enlarged rate.
 slow="$out/slow"
 mkdir -p "$slow"
 echo "[{\"pc_id\":\"pc-01\",\"mac\":\"$mac\",\"role\":\"feed\"}]" >"$slow/fleet.json"
-bun "$here/screen-monitoring-grid.ts" "$slow" "$frame" "$slow/fleet.json" 100 >"$slow/fleet.log" 2>&1 &
+bun "$here/screen-monitoring-grid.ts" "$slow" "$frame" "$slow/fleet.json" 100 "$enlarged_frame" >"$slow/fleet.log" 2>&1 &
 slow_fleet=$!
 # Wraps the page's socket: 200 ms busy per frame, and window.__evidence keeps
 # each frame's age (stand-in send time to the page's acknowledgement) and the
@@ -217,9 +277,10 @@ slow_js='(() => {
 })();'
 slow_wanted() { echo "out=\$out/slow await_wanted '.\"pc-01\" == \"$1\"'"; }
 if bun "$shot" "$jar" preload "$slow_js" goto /admin/screens until "$(tile_img pc-01)" \
+  click '[data-pc="pc-01"] button' run "$(slow_wanted enlarged)" until "window.__evidence.ages = []; true" \
   until "window.__evidence.ages.length >= 40" json slow-page shot screens-slow-page \
   window minimized run "$(slow_wanted off)" run "sleep 2" \
-  window normal run "$(slow_wanted grid)" until "window.__evidence.framesAfterShown >= 5" json slow-page-end \
+  window normal run "$(slow_wanted enlarged)" until "window.__evidence.framesAfterShown >= 5" json slow-page-end \
   >"$slow/shot.log" 2>&1; then
   echo "ok   real Screens page, deliberately slow: watched, hidden, shown again"
 else
@@ -236,8 +297,10 @@ check "slow page: frame age does not grow over the run" "$out/slow-page-ages.jso
   '.last_10_median_ms < .first_10_median_ms + 150'
 check "hidden tab: no frames after a 1 s grace; shown again: frames resume" "$out/slow-page-end.json" \
   '.framesWhileHidden == 0 and .framesAfterShown >= 5'
-check "hidden tab: pc-01 went off and came back to grid" "$slow/grid-fleet.json" \
-  '.["pc-01"].transitions == ["grid", "off", "grid"]'
+check "slow page: frames shown were enlarged-tier, 1280 px" "$slow/grid-fleet.json" \
+  '.["pc-01"].socket_told[1] == "enlarged"'
+check "hidden tab: pc-01 went off and came back enlarged" "$slow/grid-fleet.json" \
+  '.["pc-01"].transitions == ["grid", "enlarged", "off", "enlarged"]'
 
 # --- Guards (#59): one capture socket per PC, size cap, unasked and fast frames.
 guards="$out/guards"

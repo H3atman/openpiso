@@ -10,6 +10,12 @@ resolver = "2"
 [profile.dev]
 debug = 1
 
+# The Screen Monitoring JPEG encoder unoptimized takes about 190 ms per 1280 px
+# frame, too slow for the enlarged tier's 10 fps in dev builds and tests; this
+# brings it to about 75 ms (its generic encode still compiles in the Client).
+[profile.dev.package.jpeg-encoder]
+opt-level = 3
+
 # Production code must propagate or handle errors; tests may unwrap (see clippy.toml).
 [workspace.lints.clippy]
 unwrap_used = "deny"

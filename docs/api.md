@@ -1200,7 +1200,7 @@ Responses:
 
 #### Screen Monitoring wanted state {#screen-capture}
 
-Every 200 response also carries `"screen_capture": "off" | "grid"`: what the
+Every 200 response also carries `"screen_capture": "off" | "grid" | "enlarged"`: what the
 Admin wants this PC to capture for [Screen Monitoring](#screen-monitoring)
 right now. The same field is on every `pc.updated` event. Older Clients ignore
 it, and a Client reads an absent or unknown value as `"off"`.
@@ -1405,27 +1405,33 @@ View-only pictures of each PC's primary display, relayed through Admin memory
 and never stored. A shop-wide switch, `GET`/`PUT /web-admin/screen-monitoring`
 (see the owner table), is off on a fresh database. While it is off, both
 sockets below are refused with `403`, and every Client is told `"off"`. While
-it is on, a PC is wanted at `"grid"` exactly while at least one open viewer
-socket reports that PC's tile on screen. Watching writes no Audit Log entry.
+it is on, a PC is wanted at `"enlarged"` while at least one open viewer socket
+reports it enlarged, otherwise at `"grid"` while at least one reports its tile
+on screen. Each PC captures once, at the highest tier any viewer wants, and
+its frames go to every viewer watching it at either tier. Watching writes no
+Audit Log entry.
 
 ### Capture socket: `GET /api/screen/capture` (`:3210`)
 
 A WebSocket upgrade from the Client, opened only after the Client is told
-`"grid"` on its event stream or heartbeat. The PC is identified by the
+`"grid"` or `"enlarged"` on its event stream or heartbeat. The PC is identified by the
 bound `X-OpenPiso-Mac` header alone (`401` without it or for an unknown MAC).
 Frames are not evidence: a MAC is spoofable. Each PC has at most one capture
 socket: while one is open, another for the same PC is refused with `409` and
 the first keeps working. This stops a late impostor displacing the Client,
 not one that connects first.
 
-- Admin to Client: a text message with the wanted tier (`"grid"`) when the
-  socket opens and whenever it changes. On `"off"` the Admin closes the
-  socket. Turning the switch off closes every capture socket.
-- Client to Admin: one binary message per Screen Frame, a JPEG (about 480 px
-  wide, about 2 fps for `grid`). The socket's maximum message and frame size
-  is 512 KB; a larger one closes the socket before its payload is read. The
-  Admin discards frames for a PC it does not want right now and frames less
-  than 400 ms after the last one it kept at `grid`.
+- Admin to Client: a text message with the wanted tier (`"grid"` or
+  `"enlarged"`) when the socket opens and whenever it changes; the Client
+  changes tier on the same socket. On `"off"` the Admin closes the socket.
+  Turning the switch off closes every capture socket.
+- Client to Admin: one binary message per Screen Frame, a JPEG: at most 480 px
+  wide at about 2 fps for `grid`, at most 1280 px wide at about 10 fps for
+  `enlarged` (never wider than the screen). The socket's maximum message and
+  frame size is 512 KB; a larger one closes the socket before its payload is
+  read. The Admin discards frames for a PC it does not want right now and
+  frames less than 400 ms (`grid`) or 80 ms (`enlarged`) after the last one it
+  kept, judged by the tier wanted when the frame arrives.
 - The Client stops capturing on `"off"` from either path and whenever the
   socket drops. If it is still told `"grid"`, it reconnects after 5 seconds.
 
@@ -1436,12 +1442,15 @@ A WebSocket upgrade from the Screens page. It needs a live Owner Session
 included (`403` otherwise; no `Origin`, another host, and the same host at
 another port are all refused).
 
-- Page to Admin: a text message `{"visible": ["pc-01", ...]}`, the whole set
-  of PC ids whose tiles are on screen, sent whenever it changes (at most 512
-  ids; empty while the tab is hidden). A socket that has sent none wants no
-  PC. And `{"ack": "pc-01"}` once the page has shown that PC's last frame.
+- Page to Admin: a text message `{"visible": ["pc-01", ...], "enlarged":
+  "pc-02"}`, the whole set of PC ids whose tiles are on screen and the PC the
+  page shows enlarged (`null` or absent for none), sent whenever either
+  changes (at most 512 ids; empty and `null` while the tab is hidden). The
+  enlarged PC is watched whether or not it is in `visible`; the page sends
+  `visible: []` while the grid is hidden behind it. A socket that has sent
+  none wants no PC. And `{"ack": "pc-01"}` once the page has shown that PC's last frame.
   Anything else closes the socket.
-- Admin to page: binary Screen Frames of the PCs this socket has on screen,
+- Admin to page: binary Screen Frames of the PCs this socket watches,
   `[PC id length: u8][PC id][JPEG]`. Newest frame wins, by acknowledgement:
   the Admin sends a PC's next frame only after the page acknowledged the
   previous one, and it is that PC's newest; frames in between are dropped. A
