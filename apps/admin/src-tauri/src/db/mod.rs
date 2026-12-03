@@ -103,7 +103,7 @@ pub use voucher_batches::{
 };
 pub use vouchers::{create_voucher, redeem_voucher, void_voucher, vouchers};
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 64;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 65;
 
 pub async fn connect(database_path: &Path, backup_directory: &Path) -> AppResult<SqlitePool> {
     let options = SqliteConnectOptions::new()
@@ -370,6 +370,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         64,
         include_str!("../../migrations/0064_reseller_collections.sql"),
+    ),
+    (
+        65,
+        include_str!("../../migrations/0065_attendance_sold_voucher_source.sql"),
     ),
 ];
 

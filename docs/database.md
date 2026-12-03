@@ -1186,6 +1186,11 @@ Migration `0056_attendance_earning.sql` adds the S2 earning records:
   a late Rejection Credit's original `source_at` can be earlier than
   Contributions admitted before it. Rebuild uses that first Contribution's
   stored configuration version, never a version inferred from `source_at`.
+  Migration `0065_attendance_sold_voucher_source.sql` rebuilt the table to add
+  the `sold_voucher_redeemed` source kind; its insert guard checks those cents
+  against the redeemed card's Face Value (`vouchers.sold_amount_cents`),
+  because a single-mint redemption event carries no `amount_cents` and a
+  reseller card's event carries the Reseller Price.
 - `attendance_daily_progress` has one row per Account/date. Its first admitted
   Contribution freezes configuration version, threshold, reward, and first
   source event; `capped_cents` is the only mutable Attendance projection and is

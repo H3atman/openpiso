@@ -278,9 +278,10 @@ eligible Admin-host local calendar date. It awards the configured integer
 seconds of **Attendance Time**. An Account can earn at most one Attendance
 Check-In for a date.
 
-Qualifying value is cumulative integer cents from accepted Account Coin Events
+Qualifying value is cumulative integer cents from accepted Account Coin Events,
+redeemed `sold` **Vouchers** (at their **Face Value**, even with a **Reseller Price**),
 and Account-targeted **Rejection Credits** assigned to their immutable server
-date. Guest value never qualifies, value never carries between dates, and
+date. `promo` Vouchers never qualify. Guest value never qualifies, value never carries between dates, and
 later value cannot award a second Check-In. The first qualifying contribution
 fixes that Account/date's threshold and reward.
 
