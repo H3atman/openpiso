@@ -40,6 +40,8 @@ export default defineConfig(({ mode }) => ({
       "/web-admin": {
         target: "http://localhost:8080",
         changeOrigin: false,
+        // The Screens page's Screen Feed socket (ADR-0094).
+        ws: true,
       },
       "/api": {
         target: "http://localhost:8080",

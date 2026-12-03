@@ -240,6 +240,7 @@ const fixtures: Record<string, unknown> = {
   "GET /web-admin/notifications/unread-count": unreadCount,
   "GET /web-admin/notifications": alerts,
   "GET /web-admin/diagnostics-mode": diagnosticsMode,
+  "GET /web-admin/screen-monitoring": { enabled: false },
   "GET /web-admin/dashboard": dashboard,
   "GET /web-admin/update": appUpdate,
   "POST /web-admin/pc-monitoring/check-all": checkResults,

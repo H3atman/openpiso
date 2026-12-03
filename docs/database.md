@@ -1146,6 +1146,16 @@ audit event recording the new state in a single immediate transaction, so it
 stays answerable who revealed the surface and when. The table travels with the
 **Configuration** Backup Set.
 
+## Screen Monitoring switch (ADR-0094)
+
+The shop-wide switch lives in the existing `settings` key/value table as
+`screen_monitoring_enabled` (`'true'`/`'false'`). No migration seeds it: an
+absent row means off, so neither a fresh database nor an upgrade starts
+watching without an Owner's decision. `PUT /web-admin/screen-monitoring`
+writes the row and one `screen_monitoring_settings_updated` audit event in a
+single immediate transaction. Screen Frames are never stored: no table holds
+pictures or watching history.
+
 ## Attendance Rewards (S1 foundation, S2 earning, S3 claims/forfeiture and S4 reporting; ADR-0084 proposed)
 
 [ADR-0084](adr/0084-attendance-rewards.md) defines the separate

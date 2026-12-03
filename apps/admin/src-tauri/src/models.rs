@@ -1147,6 +1147,11 @@ pub struct HeartbeatInput {
     /// identity, session, money, time, Points, or routing authority.
     #[serde(default)]
     pub guard_coverage: Option<GuardCoverageReport>,
+    /// The Client can capture for Screen Monitoring (ADR-0094). Older
+    /// Clients omit it; the Admin keeps the latest value per PC in memory
+    /// only, to label a tile "Client needs update".
+    #[serde(default)]
+    pub screen_monitoring_supported: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1566,6 +1571,8 @@ pub struct ClientPcResponse<'a> {
     #[serde(flatten)]
     pub pc: &'a Pc,
     pub attendance_supported: bool,
+    /// Screen Monitoring wanted capture state (ADR-0094).
+    pub screen_capture: crate::screen_monitoring::ScreenCapture,
 }
 
 #[derive(Debug, Serialize)]
@@ -1585,6 +1592,9 @@ pub struct HeartbeatResponse {
     /// deliberately not a "Heartbeat order".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic_request_nonce: Option<String>,
+    /// Screen Monitoring wanted capture state (ADR-0094), on every response
+    /// so a Client that missed an event stream update still learns it.
+    pub screen_capture: crate::screen_monitoring::ScreenCapture,
 }
 
 /// Body of `PUT /web-admin/settings`. The owner can change the shop name

@@ -1103,9 +1103,15 @@ Request body:
   "hostname": "DESKTOP-123",
   "client_version": "0.1.0",
   "client_time_unix_ms": 1781959200000,
-  "guard_coverage": "covered"
+  "guard_coverage": "covered",
+  "screen_monitoring_supported": true
 }
 ```
+
+`screen_monitoring_supported` says the Client can capture for
+[Screen Monitoring](#screen-monitoring). Older Clients omit it (read as
+`false`). The Admin keeps the latest value per PC in memory only, to label an
+online PC's Screens tile "Client needs update".
 
 `client_time_unix_ms` is the Client's current wall-clock reading in Unix
 milliseconds. It is sent on every Heartbeat for measurement only; older Clients
@@ -1191,6 +1197,13 @@ Responses:
   `/events` reject with the bare body and never record a Pending PC.
 - **4xx/5xx** for other failures (structurally malformed body, server error).
   The client maps these to the existing "Can't reach the server" copy.
+
+#### Screen Monitoring wanted state {#screen-capture}
+
+Every 200 response also carries `"screen_capture": "off" | "grid" | "enlarged"`: what the
+Admin wants this PC to capture for [Screen Monitoring](#screen-monitoring)
+right now. The same field is on every `pc.updated` event. Older Clients ignore
+it, and a Client reads an absent or unknown value as `"off"`.
 
 #### Diagnostic Request on the response (optional) {#diagnostic-request}
 
@@ -1357,6 +1370,11 @@ event: coin.accepted
 data: {"pc_id":"pc-01","amount_cents":500,"seconds_added":2100,"coin_promo_bonus_seconds":600}
 ```
 
+Every `pc.updated` event carries `screen_capture` (see the
+[heartbeat field](#screen-capture)). When the wanted state changes, each
+open stream also gets a fresh `pc.updated` snapshot. That change signal never
+drops, so a stream that fell behind the shared queue still learns it.
+
 The server sends keep-alive comments every 10 seconds. Clients must
 reconnect when the stream closes and continue using heartbeats for
 liveness and state reconciliation.
@@ -1380,6 +1398,88 @@ read-only PC queries use the derived current state; the SSE filter is scoped to
 the resolved `pc_id` server-side, so a single subscription never sees state
 for the wrong row. When the Client later loses the server, its separate Offline
 Shutdown Countdown is governed by ADR-0045 and cached Offline Grace.
+
+## Screen Monitoring (ADR-0094) {#screen-monitoring}
+
+View-only pictures of each PC's primary display, relayed through Admin memory
+and never stored. A shop-wide switch, `GET`/`PUT /web-admin/screen-monitoring`
+(see the owner table), is off on a fresh database. While it is off, both
+sockets below are refused with `403`, and every Client is told `"off"`. While
+it is on, a PC is wanted at `"enlarged"` while at least one open viewer socket
+reports it enlarged, otherwise at `"grid"` while at least one reports its tile
+on screen. Each PC captures once, at the highest tier any viewer wants, and
+its frames go to every viewer watching it at either tier. Watching writes no
+Audit Log entry.
+
+### Capture socket: `GET /api/screen/capture` (`:3210`)
+
+A WebSocket upgrade from the Client, opened only after the Client is told
+`"grid"` or `"enlarged"` on its event stream or heartbeat. The PC is identified by the
+bound `X-OpenPiso-Mac` header alone (`401` without it or for an unknown MAC).
+Frames are not evidence: a MAC is spoofable. Each PC has at most one capture
+socket: while one is open, another for the same PC is refused with `409` and
+the first keeps working. This stops a late impostor displacing the Client,
+not one that connects first. The Admin pings the socket every 2 seconds and
+closes it after 6 seconds without a message from the Client (a frame or a
+pong), so a Client that vanished without closing frees its PC for its
+restarted Client.
+
+- Admin to Client: a text message with the wanted tier (`"grid"` or
+  `"enlarged"`) when the socket opens and whenever it changes; the Client
+  changes tier on the same socket. On `"off"` the Admin sends `"off"` and
+  closes the socket.
+  Turning the switch off closes every capture socket, even one whose PC is
+  wanted again because the switch came back on before the Admin acted.
+- Client to Admin: one binary message per Screen Frame, a JPEG: at most 480 px
+  wide at about 2 fps for `grid`, at most 1280 px wide at about 10 fps for
+  `enlarged` (never wider than the screen). The socket's maximum message and
+  frame size is 512 KB; a larger one closes the socket before its payload is
+  read. The Admin discards frames for a PC it does not want right now and
+  thins the rest to the tier's rate on average (2 fps for `grid`, 10 fps for
+  `enlarged`), judged by the tier wanted when the frame arrives: each kept
+  frame books the next slot one interval later, and a frame may come up to a
+  fifth of an interval early.
+- The Client stops capturing on `"off"` from either path and whenever the
+  socket drops. If it is still told `"grid"` or `"enlarged"`, it reconnects
+  after 5 seconds.
+
+### Viewer socket: `GET /web-admin/screens/feed` (`:8080`)
+
+A WebSocket upgrade from the Screens page. It needs a live Owner Session
+(`401` otherwise) and an `Origin` equal to the Web Admin's exact origin, port
+included (`403` otherwise; no `Origin`, another host, and the same host at
+another port are all refused).
+
+- Page to Admin: a text message `{"visible": ["pc-01", ...], "enlarged":
+  "pc-02"}`, the whole set of PC ids whose tiles are on screen and the PC the
+  page shows enlarged (`null` or absent for none), sent whenever either
+  changes (at most 512 distinct ids, the enlarged PC included; empty and
+  `null` while the tab is hidden). The
+  enlarged PC is watched whether or not it is in `visible`; the page sends
+  `visible: []` while the grid is hidden behind it. A socket that has sent
+  none wants no PC. And `{"ack": "pc-01"}` once the page has shown that PC's
+  last frame. Anything else, a binary message included, closes the socket.
+- Admin to page: binary Screen Frames of the PCs this socket watches,
+  `[PC id length: u8][PC id][JPEG]`. Newest frame wins, by acknowledgement:
+  the Admin sends a PC's next frame only after the page acknowledged the
+  previous one, and it is that PC's newest; frames in between are dropped. A
+  page that never acknowledges gets one frame per PC.
+- The Admin re-checks the Owner Session about once a second, even while a
+  send to a stalled page is waiting, and closes the socket on idle or
+  absolute expiry. Frames and acknowledgements never count
+  as human input.
+- Turning the switch off closes every viewer socket, even if it is back on
+  before the Admin acts.
+
+### Tile list: `GET /web-admin/screens` (`:8080`)
+
+Owner Session; `403` while the switch is off. One tile per visible PC, in name
+order, whatever its session state:
+`[{"pc_id": "pc-01", "name": "PC 01", "feed": "available"}]`. `feed` is
+`"offline"`, `"client_needs_update"` (online, but its latest heartbeat did not
+report `screen_monitoring_supported`), or `"available"`. The page shows "No
+picture" for an available tile on screen whose newest frame is more than 4
+seconds old, and the picture again once frames return.
 
 ## Coin events
 
@@ -2043,6 +2143,9 @@ list, create, download, delete, schedule, or restore Backups.
 | `POST /web-admin/audit/export`                     | `export_audit_log_csv`         | returns CSV (as a JSON string); `created_at` is local wall clock so the export matches the viewer, and the export ignores `offset` so it always covers the whole filtered set |
 | `POST /web-admin/diagnostics/search`               | `search_diagnostic_log`        |                                                                                                                                        |
 | `GET /web-admin/diagnostics-mode`                   | –                              | Diagnostics Mode (ADR-0081): `{ "enabled": bool }`; the shop-wide visibility flag for the Diagnostics page, toggled from Settings → Security; defaults to off; visibility only — never a security boundary |
+| `GET /web-admin/screen-monitoring`                  | –                              | Screen Monitoring (ADR-0094): `{ "enabled": bool }`; the shop-wide switch in Settings → Security; defaults to off |
+| `GET /web-admin/screens`                            | –                              | Screens page tile list: one per visible PC with `feed` (`available`, `offline`, `client_needs_update`); `403` while the switch is off ([Screen Monitoring](#screen-monitoring)) |
+| `PUT /web-admin/screen-monitoring`                  | –                              | `{ "enabled": bool }` → `{ "enabled": bool }` (stored state); Owner Session, no PIN step-up; appends `screen_monitoring_settings_updated`; turning it off closes every viewer and capture socket ([Screen Monitoring](#screen-monitoring)) |
 | `PUT /web-admin/diagnostics-mode`                   | –                              | `{ "enabled": bool }` → `{ "enabled": bool }` (stored state); requires an authenticated Owner Session, no PIN step-up; appends `diagnostics_mode_updated` recording the new state |
 | `POST /web-admin/manual-adjustment`                | `create_manual_adjustment`     |                                                                                                                                        |
 | `GET /web-admin/settings`                          | –                              | `{ "shop_name": string, "shutdown_grace_seconds": number, "offline_grace_seconds": number }` (non-secret only)                     |

@@ -75,6 +75,7 @@ export default defineConfig({
           { text: "Transfers", link: "/transfers" },
           { text: "Telegram Alerts", link: "/telegram-alerts" },
           { text: "PC Monitoring", link: "/pc-monitoring" },
+          { text: "Screen Monitoring", link: "/screen-monitoring" },
           { text: "Diskless setups", link: "/diskless" },
           { text: "Kiosk hardening", link: "/kiosk-hardening" },
         ],

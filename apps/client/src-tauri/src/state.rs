@@ -302,6 +302,10 @@ pub struct SharedState {
     /// server without the offline owner-PIN deadlock (ADR-0027 §3). Flips to
     /// `true` the moment a config is successfully saved.
     pub configured: RwLock<bool>,
+    /// What the Admin last said this PC should capture for Screen Monitoring
+    /// (ADR-0094), from the event stream or a heartbeat response. The capture
+    /// session follows it.
+    pub screen_capture: tokio::sync::watch::Sender<crate::screen_capture::ScreenCapture>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -452,6 +456,7 @@ impl Default for SharedState {
             tamper_kill_generation: AtomicU64::new(0),
             owner_pin_hash: RwLock::new(None),
             configured: RwLock::new(false),
+            screen_capture: tokio::sync::watch::Sender::default(),
         }
     }
 }

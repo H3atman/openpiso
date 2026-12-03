@@ -7,6 +7,13 @@
 //   click <selector> real mouse click on the first element matching the CSS selector
 //   shot <name>      PNG to $OPENPISO_RUN_DIR/out/<name>.png, mouse parked off the page first
 //   text <name>      the page's visible text to $OPENPISO_RUN_DIR/out/<name>.txt
+//   viewport <WxH>   resize the page, e.g. 360x780 (narrower than 768 is a phone)
+//   scroll <selector> scroll the first element matching the selector into view
+//   until <js>       the JS expression is truthy (polled; page stays open)
+//   run <bash>       a bash command that must exit 0 (e.g. an Admin-side check)
+//   preload <js>     run <js> in every page before its own scripts (put it before goto)
+//   window <state>   minimized or normal; minimizing really hides the page (visibilitychange)
+//   json <name>      window.__evidence as JSON to $OPENPISO_RUN_DIR/out/<name>.json
 // The cookie jar is curl's (-c) file holding the op_owner cookie. A step that
 // times out, or fails, exits 1 naming the step.
 import { Glob } from "bun";
@@ -127,7 +134,19 @@ async function waitSettled(text: string): Promise<void> {
   throw new Error(`timed out; page text starts: ${last.slice(0, 300).replace(/\n/g, " | ")}`);
 }
 
-// A real mouse click at the centre of the first element matching the selector.
+// Polls a JS expression until it is truthy.
+async function until(expression: string): Promise<void> {
+  const deadline = Date.now() + stepTimeoutMs;
+  while (Date.now() < deadline) {
+    if (await evaluate<unknown>(expression).catch(() => false)) return;
+    await Bun.sleep(100);
+  }
+  throw new Error("timed out; still falsy");
+}
+
+// A real mouse click at the centre of the first element matching the selector,
+// once that point hits the element and has stayed put for one poll (layout
+// can still be moving after a navigation or viewport change).
 async function click(selector: string): Promise<void> {
   const deadline = Date.now() + stepTimeoutMs;
   const find = `(() => {
@@ -135,12 +154,18 @@ async function click(selector: string): Promise<void> {
     if (!el) return null;
     el.scrollIntoView({ block: "center" });
     const b = el.getBoundingClientRect();
-    return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+    const at = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+    return el.contains(document.elementFromPoint(at.x, at.y)) ? at : null;
   })()`;
   let at: { x: number; y: number } | null = null;
+  let seen: { x: number; y: number } | null = null;
   while (!at && Date.now() < deadline) {
-    at = await evaluate<{ x: number; y: number } | null>(find);
-    if (!at) await Bun.sleep(100);
+    const found = await evaluate<{ x: number; y: number } | null>(find);
+    if (found && seen && found.x === seen.x && found.y === seen.y) at = found;
+    else {
+      seen = found;
+      await Bun.sleep(100);
+    }
   }
   if (!at) throw new Error("timed out; no element matches");
   for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
@@ -164,6 +189,38 @@ async function run(step: string, arg: string): Promise<void> {
       console.log(`saved ${out}/${arg}.png`);
       return;
     }
+    case "viewport": {
+      const [width, height] = arg.split("x").map(Number);
+      await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 768 });
+      // The override applies asynchronously; a click right after it would
+      // aim at the old layout.
+      return until(`window.innerWidth === ${width} && window.innerHeight === ${height}`);
+    }
+    case "scroll":
+      return until(`(() => {
+        const el = document.querySelector(${JSON.stringify(arg)});
+        el?.scrollIntoView({ block: "center" });
+        return Boolean(el);
+      })()`);
+    case "until":
+      return until(arg);
+    case "run": {
+      const child = Bun.spawn(["bash", "-c", arg], { stdout: "inherit", stderr: "inherit" });
+      if ((await child.exited) !== 0) throw new Error("command failed");
+      return;
+    }
+    case "preload":
+      await send("Page.addScriptToEvaluateOnNewDocument", { source: arg });
+      return;
+    case "window": {
+      const { windowId } = await send<{ windowId: number }>("Browser.getWindowForTarget");
+      await send("Browser.setWindowBounds", { windowId, bounds: { windowState: arg } });
+      return;
+    }
+    case "json":
+      await Bun.write(`${out}/${arg}.json`, JSON.stringify(await evaluate<unknown>("window.__evidence"), null, 2));
+      console.log(`saved ${out}/${arg}.json`);
+      return;
     case "text":
       await Bun.write(`${out}/${arg}.txt`, await evaluate<string>(textExpression));
       console.log(`saved ${out}/${arg}.txt`);

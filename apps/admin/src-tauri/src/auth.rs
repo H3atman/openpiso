@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::errors::{AppError, AppResult};
 
 /// An Owner Session ends after this long without human input (ADR-0074).
-const OWNER_IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
+pub const OWNER_IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// An Owner Session ends this long after issue, whatever its activity. Also
 /// the `Max-Age` of its cookie.
 pub const OWNER_ABSOLUTE_LIMIT: Duration = Duration::from_secs(12 * 60 * 60);
@@ -62,7 +62,7 @@ impl Default for OwnerTokens {
 impl OwnerTokens {
     /// Build a store whose idle/absolute expiry follows `clock`, so tests
     /// control time without editing session records.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-harness"))]
     pub fn with_clock(clock: Arc<dyn Fn() -> Instant + Send + Sync>) -> Self {
         Self {
             clock,

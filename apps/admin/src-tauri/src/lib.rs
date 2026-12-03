@@ -32,6 +32,9 @@ mod pc_identity;
 mod pending_pc;
 mod reports;
 mod run_record;
+mod screen_monitoring;
+#[cfg(any(test, feature = "test-harness"))]
+pub mod screen_monitoring_harness;
 mod serial_port_detection;
 mod server;
 mod sessions;
@@ -286,6 +289,13 @@ pub fn run() {
             let server_account_login_throttle = account_login_throttle.clone();
             let server_guards = guards.clone();
             let server_diagnostic_requests = diagnostic_requests.clone();
+            // Screen Monitoring (ADR-0094): the `:3210` capture socket and the
+            // `:8080` viewer socket share one in-memory hub.
+            let screen_feeds = tauri::async_runtime::block_on(
+                screen_monitoring::ScreenFeeds::load(&pool),
+            )
+            .map_err(|error| format!("could not load Screen Monitoring: {error}"))?;
+            let server_screen_feeds = screen_feeds.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = server::serve(
                     server_pool,
@@ -297,6 +307,7 @@ pub fn run() {
                     forwarded_log,
                     server_diagnostic_requests,
                     server_pending_pcs,
+                    server_screen_feeds,
                 )
                 .await
                 {
@@ -406,7 +417,7 @@ pub fn run() {
                 pool.clone(), owner_state.app_update.clone(), owner_state.release_feed.clone(),
             ));
             tauri::async_runtime::spawn(async move {
-                if let Err(error) = web_admin::serve(owner_state).await {
+                if let Err(error) = web_admin::serve(owner_state, screen_feeds).await {
                     error!("OpenPiso owner server stopped: {error}");
                 }
             });
