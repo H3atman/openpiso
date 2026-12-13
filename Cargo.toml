@@ -10,6 +10,12 @@ resolver = "2"
 [profile.dev]
 debug = 1
 
+# The Screen Monitoring JPEG encoder unoptimized takes about 190 ms per 1280 px
+# frame, too slow for the enlarged tier's 10 fps in dev builds and tests; this
+# brings it to about 75 ms (its generic encode still compiles in the Client).
+[profile.dev.package.jpeg-encoder]
+opt-level = 3
+
 # Production code must propagate or handle errors; tests may unwrap (see clippy.toml).
 [workspace.lints.clippy]
 unwrap_used = "deny"
@@ -27,7 +33,7 @@ argon2 = { version = "0.5", features = ["std"] }
 # OpenPiso never creates new bcrypt hashes. Remove once all accounts are Argon2.
 bcrypt = "0.16"
 chrono = { version = "0.4", features = ["serde"] }
-axum = { version = "0.8", features = ["multipart"] }
+axum = { version = "0.8", features = ["multipart", "ws"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
 rand = "0.9"

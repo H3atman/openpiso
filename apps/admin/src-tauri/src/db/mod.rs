@@ -19,6 +19,7 @@ pub mod rates;
 pub mod redemption_tiers;
 pub mod rejection_credits;
 pub mod resellers;
+pub mod screen_monitoring;
 pub mod settings;
 pub mod shop_hours;
 pub mod tamper;

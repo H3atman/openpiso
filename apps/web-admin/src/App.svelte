@@ -20,6 +20,7 @@
   import { applyThemeRecord, appliedThemeVersion } from "$lib/theme";
   import LayoutDashboardIcon from "@lucide/svelte/icons/layout-dashboard";
   import SettingsIcon from "@lucide/svelte/icons/settings";
+  import MonitorIcon from "@lucide/svelte/icons/monitor";
   import ActivityIcon from "@lucide/svelte/icons/activity";
   import TicketIcon from "@lucide/svelte/icons/ticket";
   import SlidersHorizontalIcon from "@lucide/svelte/icons/sliders-horizontal";
@@ -37,6 +38,7 @@
   // paint after it — ships only the code that screen needs, instead of one
   // bundle containing every admin page.
   const DashboardPage = lazy(() => import("$lib/pages/DashboardPage.svelte"));
+  const ScreensPage = lazy(() => import("$lib/pages/ScreensPage.svelte"));
   const SettingsPage = lazy(() => import("$lib/pages/SettingsPage.svelte"));
   const VouchersPage = lazy(() => import("$lib/pages/VouchersPage.svelte"));
   const ResellersPage = lazy(() => import("$lib/pages/ResellersPage.svelte"));
@@ -65,6 +67,10 @@
   // was already in flight when a local toggle landed drops its own, older
   // answer instead of flipping the flag back (ADR-0081).
   let diagnosticsModeGeneration = 0;
+  // Shop-wide Screen Monitoring switch (ADR-0094): the Screens page is hidden
+  // while it is off. Same ownership and generation rule as Diagnostics Mode.
+  let screenMonitoring = $state<boolean | null>(null);
+  let screenMonitoringGeneration = 0;
   const router = new BrowserRouter();
   const isMobile = new IsMobile();
 
@@ -74,6 +80,9 @@
 
   const navItems = $derived<NavItem[]>([
     { id: "/admin/dashboard", title: "Dashboard", icon: LayoutDashboardIcon },
+    ...(screenMonitoring === true
+      ? [{ id: "/admin/screens", title: "Screens", icon: MonitorIcon }]
+      : []),
     { id: "/admin/vouchers", title: "Vouchers", icon: TicketIcon, group: "Money" },
     { id: "/admin/resellers", title: "Resellers", icon: StoreIcon, group: "Money" },
     {
@@ -216,7 +225,12 @@
   $effect(() => {
     if (!authenticated) return;
     const poll = () =>
-      void Promise.all([pollTheme(), pollNotifications(), pollDiagnosticsMode()]);
+      void Promise.all([
+        pollTheme(),
+        pollNotifications(),
+        pollDiagnosticsMode(),
+        pollScreenMonitoring(),
+      ]);
     poll();
     const rootPoll = setInterval(poll, 15_000);
     return () => clearInterval(rootPoll);
@@ -269,6 +283,21 @@
     diagnosticsModeGeneration += 1;
     diagnosticsMode = enabled;
     diagnosticsModeError = "";
+  }
+
+  async function pollScreenMonitoring() {
+    const generation = ++screenMonitoringGeneration;
+    try {
+      const { enabled } = await api.getScreenMonitoring();
+      if (generation === screenMonitoringGeneration) screenMonitoring = enabled;
+    } catch {
+      // Keep the last-known value; the Diagnostics Mode poll handles sign-out.
+    }
+  }
+
+  function publishScreenMonitoring(enabled: boolean) {
+    screenMonitoringGeneration += 1;
+    screenMonitoring = enabled;
   }
 
   onMount(() => {
@@ -347,6 +376,8 @@
               {diagnosticsModeError}
               onDiagnosticsModeChange={publishDiagnosticsMode}
               onRetryDiagnosticsMode={pollDiagnosticsMode}
+              {screenMonitoring}
+              onScreenMonitoringChange={publishScreenMonitoring}
             />
           {/await}
         {:else if router.route.page === "vouchers"}
@@ -365,6 +396,16 @@
           {#await TransfersPage() then { default: Page }}
             <Page />
           {/await}
+        {:else if router.route.page === "screens"}
+          {#if screenMonitoring === true}
+            {#await ScreensPage() then { default: Page }}
+              <Page />
+            {/await}
+          {:else if screenMonitoring === false}
+            <p class="text-sm text-muted-foreground">
+              Screen Monitoring is off. Turn it on in Settings → Security.
+            </p>
+          {/if}
         {:else if router.route.page === "reports"}
           {#await ReportsPage() then { default: Page }}
             <Page />
