@@ -189,3 +189,39 @@ describe("Root shell Diagnostics Mode", { timeout: 60_000 }, () => {
     );
   });
 });
+
+describe("Sidebar navigation search", { timeout: 60_000 }, () => {
+  afterEach(cleanup);
+
+  it("jumps to individual settings across lazy navigation and within the current section", async () => {
+    window.history.replaceState(null, "", "/admin/diagnostics");
+    vi.clearAllMocks();
+    resolveShellMocks();
+    vi.mocked(api.getDiagnosticsMode).mockResolvedValue({ enabled: false });
+    const user = userEvent.setup();
+    render(App);
+    for (const main of await screen.findAllByRole("main")) main.scrollTo = vi.fn();
+    const input = await screen.findByRole("combobox");
+    await user.type(input, "web admin pin");
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(window.location.pathname).toBe("/admin/settings/security");
+      expect(document.activeElement).toBe(screen.getByRole("region", { name: /Web Admin PIN/ }));
+    }, SLOW);
+
+    await user.type(input, "owner pin");
+    await user.click(screen.getByRole("option", { name: /Owner PIN/ }));
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByRole("region", { name: /Owner PIN/ }));
+    });
+    expect(screen.queryByRole("listbox")).toBeNull();
+
+    await user.type(input, "diagnostics");
+    await user.click(screen.getByRole("option", { name: /Turn on Diagnostics Mode/ }));
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByRole("region", { name: "Diagnostics Mode" }));
+    });
+    expect(window.location.pathname).toBe("/admin/settings/security");
+    expect(api.setDiagnosticsMode).not.toHaveBeenCalled();
+  });
+});

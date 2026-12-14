@@ -25,7 +25,7 @@
   } = $props();
 </script>
 
-<div class={cn("flex items-start justify-between gap-4", className)}>
+<div data-setting={id} class={cn("flex items-start justify-between gap-4", className)}>
   <div class="min-w-0 flex-1">
     <label class="text-sm font-medium" for={id}>{label}</label>
     {#if typeof description === "string"}

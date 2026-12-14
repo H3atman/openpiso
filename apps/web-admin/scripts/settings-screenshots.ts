@@ -3,6 +3,7 @@
 // scripts/screenshot-runner.ts. Fetch is fixture-stubbed in
 // src/test/settings-harness-main.ts.
 // Usage: bun run scripts/settings-screenshots.ts --out <dir>
+import { settingTargets } from "../src/lib/navigation-search";
 import { settingsSections, type SettingsSection } from "../src/lib/routing";
 import { runScreenshots, type ShotState } from "./screenshot-runner";
 
@@ -18,8 +19,16 @@ const emptySections: SettingsSection[] = ["pcs", "points", "wheel", "telegram", 
 const states: State[] = [
   ...settingsSections.flatMap(({ id: section }): State[] => {
     const base = { section, scenario: "default", fullPage: true } as const;
+    const targets = Object.keys(settingTargets[section]);
     return [
-      { ...base, file: `settings-${section}-desktop-light.png`, theme: "light", device: "desktop" },
+      {
+        ...base, file: `settings-${section}-desktop-light.png`, theme: "light", device: "desktop",
+        until: {
+          expr: `${JSON.stringify(targets)}.every(key =>
+            document.querySelector('main [data-setting="' + key + '"]'))`,
+          what: `missing sidebar search destination in ${section}`,
+        },
+      },
       { ...base, file: `settings-${section}-wide-dark.png`, theme: "dark", device: "wide" },
       { ...base, file: `settings-${section}-phone-light.png`, theme: "light", device: "phone" },
       { ...base, file: `settings-${section}-phone-dark.png`, theme: "dark", device: "phone" },

@@ -1,3 +1,17 @@
+import type { IconProps } from "@lucide/svelte";
+import type { Component } from "svelte";
+
+export interface NavItem {
+  id: string;
+  title: string;
+  icon: Component<IconProps>;
+  group?: string;
+  children?: { id: string; title: string }[];
+  badge?: string | number;
+  // Hidden pages remain searchable through their Security switch.
+  enableInSecurity?: "Screen Monitoring" | "Diagnostics Mode";
+}
+
 export type PcStatus = "offline" | "online" | "in_use" | "locked";
 
 export interface Pc {
