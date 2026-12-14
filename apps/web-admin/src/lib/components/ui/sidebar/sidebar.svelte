@@ -43,6 +43,11 @@
 			data-sidebar="sidebar"
 			data-slot="sidebar"
 			data-mobile="true"
+			onOpenAutoFocus={(event) => {
+				// Opening navigation by tap shouldn't summon the phone keyboard.
+				event.preventDefault();
+				if (!ref?.contains(document.activeElement)) ref?.focus();
+			}}
 			class={cn(
 				"bg-sidebar text-sidebar-foreground w-(--sidebar-width) p-0 [&>button]:hidden",
 				className

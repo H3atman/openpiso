@@ -23,7 +23,7 @@
   } = $props();
 </script>
 
-<div class={cn("grid content-start gap-1.5", className)}>
+<div data-setting={id} class={cn("grid content-start gap-1.5", className)}>
   <label class="text-sm font-medium" for={id}>{label}</label>
   {@render children()}
   {#if hint}

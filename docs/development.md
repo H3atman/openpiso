@@ -670,6 +670,27 @@ bun run scripts/vouchers-screenshots.ts --out <dir>
   `tab=vouchers|batches|template`, `editor=html|css|script`,
   `scenario=default|empty`, `theme=light|dark`.
 
+#### Verify sidebar search
+
+From `apps/web-admin`, run `bun run test navigation-search app-sidebar App.svelte.test`.
+The Settings screenshot command above also checks that each indexed setting
+has a destination in the rendered default desktop fixtures.
+
+To try it without a shop, run `bun run dev --host 127.0.0.1` and open
+[the Settings harness](http://127.0.0.1:5173/admin/settings-harness.html?section=shop)
+on the port Vite prints. Reopen that link to reset the demo.
+
+1. Collapse the sidebar and press `/`. Check that **Search** appears above
+   **Dashboard** and has focus. Type `PIN`, use the arrows to select
+   **Web Admin PIN**, and press Enter. Security should open at that card.
+2. Type `/` in a PIN field. It should stay in that field. Click outside it,
+   press `/`, type `no-such-setting`, and use Escape to restore the menu.
+3. At 360px wide, open the sidebar and tap **Search**. Type `offline grace`
+   and tap the result. The sidebar should close and reveal the field in Shop.
+4. Search for `Screens`. The fixture has Screen Monitoring off. Check that
+   the result explains how to enable it and opens **Security** with
+   **Screen Monitoring** highlighted and still off.
+
 ## Optional agent skills
 
 Agent skills are not build dependencies. Install outside the tracked source with
