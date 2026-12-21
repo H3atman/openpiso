@@ -331,7 +331,7 @@ pub fn report_endpoint(server_url: &str, mac: Option<&str>) {
         return;
     }
     // The version first, as its own message: a Guard from before Client
-    // Update ignores it and still learns the endpoint (ADR-0094).
+    // Update ignores it and still learns the endpoint (ADR-0095).
     send_message(GuardMessage::ClientVersion(
         env!("CARGO_PKG_VERSION").to_owned(),
     ));

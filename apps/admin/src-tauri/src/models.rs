@@ -268,7 +268,7 @@ pub struct Pc {
     /// Signed Admin receipt time minus the Client's reported Unix time. A
     /// positive value means the Client clock is behind the Admin clock.
     pub clock_difference_ms: Option<i64>,
-    /// The Client version this PC last reported in a Heartbeat (ADR-0094);
+    /// The Client version this PC last reported in a Heartbeat (ADR-0095);
     /// `None` until it reports one.
     pub client_version: Option<String>,
     /// Whether that version differs from this Admin's. A differing PC stays
@@ -1136,7 +1136,7 @@ pub struct GuardStateInput {
     #[serde(default)]
     pub forwarded: Option<GuardForwardedLines>,
     /// The version at which the Guard's last Client Update failed or left
-    /// the Client on another version (ADR-0094). Absent once the Client
+    /// the Client on another version (ADR-0095). Absent once the Client
     /// reaches the version it was named, and from Guards older than this field.
     #[serde(default)]
     pub client_update_failed_version: Option<String>,
@@ -1161,7 +1161,7 @@ pub struct GuardStateResponse {
     pub decided_at: Option<String>,
     /// Seconds the Guard should wait before polling again.
     pub poll_interval_secs: u64,
-    /// The Client version this PC should run (ADR-0094). Present only while
+    /// The Client version this PC should run (ADR-0095). Present only while
     /// the Admin carries a Client and the PC has no session of any kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_version: Option<String>,

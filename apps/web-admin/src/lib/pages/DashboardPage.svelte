@@ -484,7 +484,7 @@
                           </Badge>
                         {/if}
                         {#if pc.client_version_differs}
-                          <!-- The Admin's verdict (ADR-0094); the PC stays rentable. -->
+                          <!-- The Admin's verdict (ADR-0095); the PC stays rentable. -->
                           <Badge
                             variant="outline"
                             class="border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-100"
@@ -495,7 +495,7 @@
                           </Badge>
                         {/if}
                         {#if pc.client_update_failed}
-                          <!-- The Guard's report, gated by the Admin (ADR-0094). -->
+                          <!-- The Guard's report, gated by the Admin (ADR-0095). -->
                           <Badge
                             variant="outline"
                             class="border-red-200 bg-red-50 text-red-900 dark:border-red-900 dark:bg-red-950 dark:text-red-100"

@@ -1,5 +1,5 @@
 // Stages the Client payload the Admin installer carries for Client Update
-// (ADR-0094): copies the Client installer to <out-dir>/client-setup.exe, signs
+// (ADR-0095): copies the Client installer to <out-dir>/client-setup.exe, signs
 // it with the Admin's updater key (TAURI_SIGNING_PRIVATE_KEY and
 // TAURI_SIGNING_PRIVATE_KEY_PASSWORD, read by `tauri signer sign` from the
 // environment), and verifies the signature against the public key in the

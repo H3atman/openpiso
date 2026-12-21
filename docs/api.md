@@ -1042,7 +1042,7 @@ inline advisory when the absolute value exceeds 60 seconds.
 
 Each PC also includes nullable `client_version`, the Client version it last
 reported in a Heartbeat, and `client_version_differs`, the Admin's verdict that
-this version is reported and differs from the Admin's own (ADR-0094). The mark
+this version is reported and differs from the Admin's own (ADR-0095). The mark
 is for the Owner only; such a PC stays rentable. Web Admin shows both and
 computes neither.
 
@@ -1317,7 +1317,7 @@ Request body:
   batch, so Admin may append the same lines twice. A poll without
   `forwarded` behaves exactly as it did before the widening, including
   "stay on" for an unknown MAC.
-- `client_update_failed_version` — optional (ADR-0094): the version the Guard
+- `client_update_failed_version` — optional (ADR-0095): the version the Guard
   was named and its last Client Update failed to bring the Client to. Absent
   when there is no such failure, including once the Client reaches the named
   version. Admin stores it for a registered PC (a poll without it clears it)
@@ -1339,7 +1339,7 @@ is refused with `401` so its lines are never acknowledged for something Admin
 never stored.
 
 `client_version` (Client Update,
-[ADR-0094](adr/0094-client-update-from-the-server-pc.md)) is present only when
+[ADR-0095](adr/0095-client-update-from-the-server-pc.md)) is present only when
 the PC has no session of any kind (no guest time, no signed-in account), the
 Admin carries a signature file, and the `ProductVersion` read from the version
 resource of the Client installer it carries equals the Admin's own version.

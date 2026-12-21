@@ -1,4 +1,4 @@
-//! Client Update (ADR-0094): bring the installed Client to the version the
+//! Client Update (ADR-0095): bring the installed Client to the version the
 //! Admin names, by running the signed Client installer the Admin serves.
 //!
 //! The order is the safety property. Everything that can fail without cost
@@ -38,7 +38,7 @@ const COVER_PAINT_WAIT: Duration = Duration::from_secs(2);
 
 /// Set while this Guard is deliberately stopping and replacing the Client. The
 /// guard loop reads it so the Client's exit is neither a Tamper Kill nor a
-/// reason to relaunch it (ADR-0048, ADR-0094).
+/// reason to relaunch it (ADR-0048, ADR-0095).
 static CLIENT_UPDATING: AtomicBool = AtomicBool::new(false);
 
 pub fn in_progress() -> bool {

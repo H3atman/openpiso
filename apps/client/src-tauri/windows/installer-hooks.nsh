@@ -47,7 +47,7 @@ FunctionEnd
 
 !macro NSIS_HOOK_PREINSTALL
   ; Keep a working Guard running until its replacement is validated, even
-  ; when this installer is run by that very Guard (Client Update, ADR-0094).
+  ; when this installer is run by that very Guard (Client Update, ADR-0095).
   ; Windows will not overwrite the image of a running process, and the silent
   ; installer skips a file it cannot open yet exits 0, but it does allow the
   ; image to be renamed. So move the running image aside and put a copy back:
@@ -221,7 +221,7 @@ FunctionEnd
   Pop $R7
   Sleep 2000  ; Give it a moment to stop gracefully
   Delete "${GUARD_BACKUP}"
-  ; The Guard's Client Update staging folder (ADR-0094) is not an installed
+  ; The Guard's Client Update staging folder (ADR-0095) is not an installed
   ; file, so the template would leave it and with it $INSTDIR behind.
   RMDir /r /REBOOTOK "$INSTDIR\update"
 !macroend

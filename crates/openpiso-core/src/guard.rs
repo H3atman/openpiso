@@ -40,7 +40,7 @@ pub enum GuardMessage {
     /// by itself.
     AdminEndpoint { url: String, mac: String },
     /// The Client's own version, for the Guard's Client Update check
-    /// (ADR-0094). Sent just before `AdminEndpoint`, as its own message so a
+    /// (ADR-0095). Sent just before `AdminEndpoint`, as its own message so a
     /// Guard from before Client Update, which ignores unknown tags, still
     /// learns the endpoint.
     ClientVersion(String),

@@ -1,4 +1,4 @@
-//! The Client payload the Admin serves for Client Update (ADR-0094).
+//! The Client payload the Admin serves for Client Update (ADR-0095).
 //!
 //! The Client Guard downloads the signed Client installer and its signature
 //! from the Admin and verifies it itself, so serving them needs no trust in

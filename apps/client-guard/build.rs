@@ -1,4 +1,4 @@
-// The Client Update release public key (ADR-0094), compiled in so there is no
+// The Client Update release public key (ADR-0095), compiled in so there is no
 // runtime switch that can skip verification. It is the Admin's updater key
 // from its tauri.conf.json; `OPENPISO_UPDATE_PUBKEY` replaces it at build time
 // only, for the CI smoke job that has no release private key.

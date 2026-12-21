@@ -223,7 +223,7 @@ pub(crate) fn router_with_throttle(
         // desired power state. It never creates or rebinds a PC row, and it
         // carries no session, money, time, or Points authority.
         .route("/api/guard/state", post(guard_state))
-        // Client Update payload (ADR-0094): the signed Client installer and
+        // Client Update payload (ADR-0095): the signed Client installer and
         // its signature. Unauthenticated like the poll; the Guard installs
         // nothing that does not verify against its compiled-in release key.
         .route("/api/client-update/installer", get(client_update_installer))
@@ -1133,7 +1133,7 @@ async fn guard_state(
     }))
 }
 
-/// The Client version this PC should run (ADR-0094): the Admin's own, named
+/// The Client version this PC should run (ADR-0095): the Admin's own, named
 /// only when the installer the Admin carries is that version and the PC has no
 /// session of any kind.
 /// The Admin alone decides timing; the Guard acts on what it is told.

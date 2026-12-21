@@ -148,7 +148,7 @@ pub fn relaunch(report: Option<TamperKillArgs>) -> Result<ClientProcess, String>
 /// Start `exe_path` with `command_line` as the user attached to the active
 /// console, in the default interactive desktop. The child is not tied to this
 /// service: it keeps running if the service stops. Relaunch and the Update
-/// Cover (ADR-0094) both start their process here.
+/// Cover (ADR-0095) both start their process here.
 ///
 /// On non-Windows or debug builds, logs and returns `Ok` without launching.
 #[cfg(all(windows, not(debug_assertions)))]

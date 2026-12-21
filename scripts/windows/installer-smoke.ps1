@@ -12,7 +12,7 @@
 # Code. It approves the PC only for the Client Update leg (below). A JSON report
 # lands in -OutDir either way.
 #
-# Client Update leg (ADR-0094), only when -UpdateKey and -OlderClientDir are
+# Client Update leg (ADR-0095), only when -UpdateKey and -OlderClientDir are
 # both given: the Client installed in step 4 is the OLDER build from
 # -OlderClientDir, whose Guard was compiled with the public half of -UpdateKey
 # (OPENPISO_UPDATE_PUBKEY). After the Pending PC check, the leg approves the PC
@@ -394,7 +394,7 @@ try {
     $localIps = @("127.0.0.1") + @(Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { $_.IPAddress })
     Add-Check "pending_source_ip" ($localIps -contains $pending.source_ip) "source_ip $($pending.source_ip) is this machine"
 
-    # 8. Client Update leg (ADR-0094).
+    # 8. Client Update leg (ADR-0095).
     if ($updateLeg -and $clientLaunchedBy -ne "guard") {
         # Without a console session the Guard cannot start the Update Cover and
         # refuses the update before touching the Client. That is not a pass.

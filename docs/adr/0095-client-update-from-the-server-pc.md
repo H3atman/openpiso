@@ -1,4 +1,4 @@
-# ADR-0094: Client Update from the Server PC, installed by the Client Guard
+# ADR-0095: Client Update from the Server PC, installed by the Client Guard
 
 - Status: Accepted
 - Date: 2026-11-30

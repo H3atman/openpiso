@@ -547,7 +547,7 @@ mod platform {
             // the end. Only a broken pipe ends the loop, so an endpoint
             // message can never be mistaken for a death.
             let mut exit_message = None;
-            // The Client sends its version just before its endpoint (ADR-0094).
+            // The Client sends its version just before its endpoint (ADR-0095).
             let mut client_version = None;
             loop {
                 match instance.read_message() {

@@ -69,7 +69,7 @@ jobs:
       - name: Build bundled web admin
         run: bun run build:web-admin
 
-      # The Client is built first: the Admin installer carries it (ADR-0094).
+      # The Client is built first: the Admin installer carries it (ADR-0095).
       # Its Guard compiles in the Admin's updater public key; the staging step
       # below refuses the test-only OPENPISO_UPDATE_PUBKEY override.
       - name: Build Client NSIS installer with Guard service

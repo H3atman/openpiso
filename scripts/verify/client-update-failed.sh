@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# "Last Client Update failed" in the PC list (#69, ADR-0094) against a fresh
+# "Last Client Update failed" in the PC list (#69, ADR-0095) against a fresh
 # Admin; run via `scripts/verify/openpiso-run.sh run -- scripts/verify/client-update-failed.sh`.
 # One approved PC reports Client 0.0.1. Its Guard's poll says its last attempt
 # at the Admin's version failed (`client_update_failed_version`); the PC JSON

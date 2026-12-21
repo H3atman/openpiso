@@ -33,7 +33,7 @@ pub struct GuardReport {
     pub disarmed: bool,
     pub relaunch_attempts: i64,
     /// The named version the last Client Update failed to bring the Client
-    /// to (ADR-0094). Absent otherwise, so the body keeps its older shape.
+    /// to (ADR-0095). Absent otherwise, so the body keeps its older shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_update_failed_version: Option<String>,
 }
@@ -46,7 +46,7 @@ pub struct GuardState {
     #[serde(default)]
     pub nonce: Option<String>,
     /// The Client version this PC should run, named only while the Admin
-    /// considers the PC idle (ADR-0094). The Guard never decides timing.
+    /// considers the PC idle (ADR-0095). The Guard never decides timing.
     #[serde(default)]
     pub client_version: Option<String>,
 }

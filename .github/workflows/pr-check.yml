@@ -71,7 +71,7 @@ jobs:
       - name: Install frontend dependencies
         run: bun install --frozen-lockfile
 
-      # Client Update (ADR-0094): the Guard verifies the Client installer
+      # Client Update (ADR-0095): the Guard verifies the Client installer
       # against a public key compiled into it. This job has no release private
       # key, so it makes a throwaway pair and compiles the public half into
       # both Clients' Guards (build.rs reads OPENPISO_UPDATE_PUBKEY). Its

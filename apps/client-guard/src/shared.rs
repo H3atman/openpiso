@@ -22,7 +22,7 @@ pub struct GuardShared {
     /// a recovered PC has none.
     relaunch_attempts: AtomicI64,
     /// Whether a verified Client has reported its endpoint during this Guard
-    /// process's lifetime. A cached endpoint alone (ADR-0094: a diskless image
+    /// process's lifetime. A cached endpoint alone (ADR-0095: a diskless image
     /// carries the master PC's) is enough to poll but not to act on a named
     /// Client version.
     endpoint_reported: AtomicBool,

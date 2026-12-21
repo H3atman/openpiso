@@ -16,10 +16,10 @@ export interface Pc {
   /** The Client version this PC last reported; null until it reports one. */
   client_version: string | null;
   /** The Admin's verdict that this Client differs from its own version.
-   *  A mark only: the PC stays rentable (ADR-0094). */
+   *  A mark only: the PC stays rentable (ADR-0095). */
   client_version_differs: boolean;
   /** The Admin's verdict that this PC's last Client Update to the Admin's
-   *  version failed; only ever true while the version differs (ADR-0094). */
+   *  version failed; only ever true while the version differs (ADR-0095). */
   client_update_failed: boolean;
 }
 

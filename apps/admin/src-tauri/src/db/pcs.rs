@@ -773,7 +773,7 @@ pub async fn pc_id_by_mac(pool: &SqlitePool, mac: &str) -> AppResult<Option<Stri
 }
 
 /// Store what this PC's Guard reported about its last Client Update
-/// (ADR-0094): the version it failed to reach, or `None`. Diagnostic only; the
+/// (ADR-0095): the version it failed to reach, or `None`. Diagnostic only; the
 /// `Pc` JSON reads it solely to mark the PC for the Owner. An implausibly long
 /// value is stored as `None`. Writes only when the value changes, so the
 /// ten-second poll does not rewrite the row.

@@ -13,7 +13,7 @@ authors.workspace = true
 # request is a hand-written HTTP/1.1 POST over `TcpStream` to a plain-HTTP LAN
 # address, which is a far smaller thing to add to a SYSTEM service.
 #
-# ADR-0094 adds `minisign-verify`: the Guard installs a downloaded Client only
+# ADR-0095 adds `minisign-verify`: the Guard installs a downloaded Client only
 # after its minisign signature verifies. Verify-only, no HTTP or TLS with it.
 
 [dependencies]

@@ -3,7 +3,7 @@
 Windows x64, stable releases. See [ADR-0086](adr/0086-admin-app-update.md).
 Admin has signed App Updates. The Admin installer carries the signed Client
 installer of its own version, and each PC's Client Guard brings its Client to that
-version ([ADR-0094](adr/0094-client-update-from-the-server-pc.md)). The published
+version ([ADR-0095](adr/0095-client-update-from-the-server-pc.md)). The published
 Client installer includes Client Guard and is still installed by hand once per PC
 (`perMachine`, UAC).
 Source is public under PolyForm Shield 1.0.0 (source-available, not OSI open
@@ -218,7 +218,7 @@ automatic checks on metered/restricted connections. See
 [installation](installation.md#admin-app-update-adr-0086) and its Pre-Migration
 Backup recovery procedure. An App Update never installs the Client itself: the
 updated Admin carries the new Client, and each PC's Client Guard installs it
-(Client Update, ADR-0094). The first release with Client Update still has to be
+(Client Update, ADR-0095). The first release with Client Update still has to be
 installed by hand on each PC (and the diskless image re-saved once).
 
 ## Forking / your own releases

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Client Update on the Admin's client/device API (ADR-0094); run via
+# Client Update on the Admin's client/device API (ADR-0095); run via
 # `scripts/verify/openpiso-run.sh run -- scripts/verify/client-update.sh`.
 # The Admin's payload folder is $OPENPISO_CLIENT_PAYLOAD_DIR (set by the run
 # helper); this script fills it with stand-in installers from

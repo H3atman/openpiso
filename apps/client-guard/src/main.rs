@@ -69,7 +69,7 @@ pub(crate) fn unix_time_millis() -> i64 {
 }
 
 fn main() {
-    // The Update Cover (ADR-0094) is this same executable, copied outside the
+    // The Update Cover (ADR-0095) is this same executable, copied outside the
     // install directory. It is a plain window, not a service: no logging, no
     // pipe, no Admin contact.
     if std::env::args().any(|argument| argument == "--update-cover") {
@@ -341,7 +341,7 @@ fn tracked_process_state(
 /// fact is never older than one probe round when the Admin reads it.
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
 
-/// How long a failed Client Update waits before the next attempt (ADR-0094).
+/// How long a failed Client Update waits before the next attempt (ADR-0095).
 const UPDATE_RETRY_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 
 /// A Guard that starts this soon after a Client Update attempt was started by
@@ -398,7 +398,7 @@ fn spawn_poll_thread(shared: Arc<GuardShared>) {
                 continue;
             };
 
-            // Client Update (ADR-0094). The Admin names a version only while
+            // Client Update (ADR-0095). The Admin names a version only while
             // this PC is idle; a failure leaves the Client as it is and the
             // next attempt waits out UPDATE_RETRY_COOLDOWN. A version named
             // before a Client reported its endpoint to this Guard is ignored:
@@ -563,7 +563,7 @@ fn run_guard_loop() {
     let shared = Arc::new(GuardShared::new(endpoint::load()));
     // Read before the poll thread can start another attempt. Nothing else
     // starts the Client the installer stopped, so the first level check runs
-    // at once instead of after LEVEL_CHECK_INTERVAL (ADR-0094).
+    // at once instead of after LEVEL_CHECK_INTERVAL (ADR-0095).
     let mut relaunch_after_update = client_update::attempted_within(UPDATE_RELAUNCH_WINDOW);
     spawn_poll_thread(Arc::clone(&shared));
 
@@ -612,7 +612,7 @@ fn run_guard_loop() {
                 pending_relaunch = None;
                 relaunch_retries = 0;
                 clear_end_session_notice();
-                // The Update Cover waits for this marker (ADR-0094).
+                // The Update Cover waits for this marker (ADR-0095).
                 if let Ok(directory) = client_update::staging_dir() {
                     let _ = std::fs::create_dir_all(&directory);
                     let _ = std::fs::write(directory.join(update_cover::CLIENT_UP_MARKER), b"");
@@ -641,7 +641,7 @@ fn run_guard_loop() {
             }
             Ok(pipe::PipeEvent::ClientDisconnected { message }) => {
                 shared.set_client_connected(false);
-                // A Client Update stops the Client on purpose (ADR-0094). It
+                // A Client Update stops the Client on purpose (ADR-0095). It
                 // is not a Tamper Kill, and nothing relaunches it: the
                 // installer is about to replace this Guard.
                 if client_update::in_progress() {

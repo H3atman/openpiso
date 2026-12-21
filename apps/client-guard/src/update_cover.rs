@@ -1,4 +1,4 @@
-//! The Update Cover (ADR-0094): one plain full-screen window that hides the
+//! The Update Cover (ADR-0095): one plain full-screen window that hides the
 //! whole desktop while a Client Update replaces the Client.
 //!
 //! It runs as a copy of the Guard's own executable (`--update-cover`), started

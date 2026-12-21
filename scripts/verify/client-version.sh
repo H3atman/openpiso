@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Client version in the PC list (#73, ADR-0094) against a fresh Admin; run via
+# Client version in the PC list (#73, ADR-0095) against a fresh Admin; run via
 # `scripts/verify/openpiso-run.sh run -- scripts/verify/client-version.sh`.
 # Two Clients knock with real heartbeats and are approved: pc "same" reports
 # the Admin's own version, pc "old" reports 0.0.1. A third PC is registered and
