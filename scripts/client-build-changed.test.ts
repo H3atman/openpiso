@@ -138,13 +138,20 @@ afterEach(async () => {
   repo = undefined;
 });
 
+// A git hook (the pre-push hook runs these tests) exports GIT_DIR and its
+// siblings, which would point every git command here at the real repository
+// instead of the temporary one.
+const outsideAnyRepository = Object.fromEntries(
+  Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")),
+);
+
 async function git(...args: string[]): Promise<string> {
   const proc = Bun.spawn(["git", ...args], {
     cwd: repo,
     stdout: "pipe",
     stderr: "pipe",
     env: {
-      ...process.env,
+      ...outsideAnyRepository,
       GIT_AUTHOR_NAME: "t",
       GIT_AUTHOR_EMAIL: "t@example.invalid",
       GIT_COMMITTER_NAME: "t",
@@ -169,7 +176,7 @@ async function write(files: Record<string, string>): Promise<void> {
 async function cli(...args: string[]) {
   const proc = Bun.spawn(
     ["bun", join(import.meta.dir, "client-build-changed.ts"), ...args],
-    { cwd: repo, stdout: "pipe", stderr: "pipe" },
+    { cwd: repo, stdout: "pipe", stderr: "pipe", env: outsideAnyRepository },
   );
   return {
     out: (await new Response(proc.stdout).text()).trim(),
