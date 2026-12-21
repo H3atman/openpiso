@@ -605,22 +605,28 @@ impl UpdateService {
 
 /// Startup and six-hour automatic checks run independently of session timers;
 /// each downloads the offered update ahead of the Owner (never installs it).
+/// A failed check or download (usually offline) is retried after 15 minutes.
 pub async fn run(
     pool: SqlitePool,
     service: Arc<UpdateService>,
     feed: Arc<dyn ReleaseFeed>,
     installer: Arc<dyn Installer>,
 ) {
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 60 * 60));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+    let mut wait = std::time::Duration::ZERO;
     loop {
-        interval.tick().await;
+        tokio::time::sleep(wait).await;
+        wait = INTERVAL;
         match db::app_update::auto_check(&pool).await {
             Ok(true) => {
-                if service.check(feed.as_ref()).await.is_none() {
-                    if let Err(error) = service.download_offered(&pool, installer.as_ref()).await {
-                        tracing::warn!(target: "openpiso_admin_lib::app_update", "automatic App Update download failed: {error}");
-                    }
+                if let Some(error) = service.check(feed.as_ref()).await {
+                    tracing::warn!(target: "openpiso_admin_lib::app_update", "automatic App Update check failed: {error}");
+                    wait = RETRY;
+                } else if let Err(error) = service.download_offered(&pool, installer.as_ref()).await
+                {
+                    tracing::warn!(target: "openpiso_admin_lib::app_update", "automatic App Update download failed: {error}");
+                    wait = RETRY;
                 }
             }
             Ok(false) => {}

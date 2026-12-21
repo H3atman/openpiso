@@ -11022,6 +11022,134 @@ mod tests {
         task.abort();
     }
 
+    /// Moves the background check's clock forward without real waiting.
+    async fn advance_update_clock(duration: std::time::Duration) {
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn app_update_background_check_retries_after_fifteen_minutes_only_when_it_failed() {
+        let (_, newer) = update_fixture_versions();
+        let mut state = test_state().await;
+        let feed = Arc::new(crate::app_update::testing::FakeReleaseFeed(
+            std::sync::Mutex::new(Err("startup feed offline".to_owned())),
+        ));
+        state.release_feed = feed.clone();
+        let address = spawn(state.clone()).await;
+        let client = reqwest::Client::new();
+        let auth = setup_and_token(&client, &address, "retry-pin").await;
+        let task = tokio::spawn(crate::app_update::run(
+            state.pool.clone(),
+            state.app_update.clone(),
+            state.release_feed.clone(),
+            state.installer.clone(),
+        ));
+        await_update_state(&client, &address, &auth, |body| {
+            body["lastError"] == "internal error: startup feed offline"
+        })
+        .await;
+        *feed.0.lock().expect("feed") =
+            Ok(vec![update_release(&newer, db::CURRENT_SCHEMA_VERSION)]);
+        advance_update_clock(std::time::Duration::from_secs(15 * 60)).await;
+        let body = await_update_state(&client, &address, &auth, |body| {
+            body.get("downloadedVersion").is_some()
+        })
+        .await;
+        assert_eq!(body["downloadedVersion"], newer);
+        // A successful check and download keep the six-hour cadence.
+        *feed.0.lock().expect("feed") = Err("next six-hour check".to_owned());
+        advance_update_clock(std::time::Duration::from_secs(15 * 60)).await;
+        let early: serde_json::Value = client
+            .get(format!("http://{address}/web-admin/update"))
+            .owner(&auth)
+            .send()
+            .await
+            .expect("state")
+            .json()
+            .await
+            .expect("JSON");
+        assert!(early.get("lastError").is_none(), "{early}");
+        advance_update_clock(std::time::Duration::from_secs(6 * 60 * 60)).await;
+        await_update_state(&client, &address, &auth, |body| {
+            body["lastError"] == "internal error: next six-hour check"
+        })
+        .await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn app_update_failed_automatic_download_retries_without_recording_a_failed_update() {
+        let (_, newer) = update_fixture_versions();
+        let dir = tempfile::tempdir().expect("data directory");
+        let mut state = test_state_in(dir.path()).await;
+        state.release_feed = Arc::new(crate::app_update::testing::FakeReleaseFeed(
+            std::sync::Mutex::new(Ok(vec![update_release(&newer, db::CURRENT_SCHEMA_VERSION)])),
+        ));
+        let prepares = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        state.installer = Arc::new(crate::app_update::testing::FakeInstaller {
+            fail_prepare: true,
+            prepares: prepares.clone(),
+            ..Default::default()
+        });
+        state
+            .run_records
+            .start(env!("CARGO_PKG_VERSION"))
+            .expect("run start");
+        let address = spawn(state.clone()).await;
+        let client = reqwest::Client::new();
+        let auth = setup_and_token(&client, &address, "retry-download-pin").await;
+        let task = tokio::spawn(crate::app_update::run(
+            state.pool.clone(),
+            state.app_update.clone(),
+            state.release_feed.clone(),
+            state.installer.clone(),
+        ));
+        let attempts = |count| {
+            let prepares = prepares.clone();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while prepares.load(std::sync::atomic::Ordering::SeqCst) < count {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("download attempt deadline");
+            }
+        };
+        attempts(1).await;
+        await_update_state(&client, &address, &auth, |body| {
+            body.get("download").is_none()
+        })
+        .await;
+        advance_update_clock(std::time::Duration::from_secs(15 * 60)).await;
+        attempts(2).await;
+        task.abort();
+        let body = await_update_state(&client, &address, &auth, |body| {
+            body.get("download").is_none()
+        })
+        .await;
+        assert!(body.get("lastResult").is_none(), "{body}");
+        assert!(body.get("downloadedVersion").is_none(), "{body}");
+        assert!(body.get("ready").is_none(), "{body}");
+        let history: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("run_records.json")).expect("Run Records"),
+        )
+        .expect("record JSON");
+        assert!(history[0].get("app_update_result").is_none(), "{history}");
+        let install_audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE event_type IN ('app_update_install', 'app_update_rollback')",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .expect("install audits");
+        assert_eq!(install_audits, 0);
+    }
+
     /// Polls Owner state until `done` holds, so background work is observed
     /// through the same surface the Web Admin reads.
     async fn await_update_state(
