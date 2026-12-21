@@ -10929,6 +10929,7 @@ mod tests {
             state.pool.clone(),
             state.app_update.clone(),
             state.release_feed.clone(),
+            state.installer.clone(),
         ));
         let url = format!("http://{address}/web-admin/update");
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -11001,6 +11002,7 @@ mod tests {
             restarted.pool.clone(),
             restarted.app_update.clone(),
             restarted.release_feed.clone(),
+            restarted.installer.clone(),
         ));
         for _ in 0..20 {
             tokio::task::yield_now().await;
@@ -11018,6 +11020,101 @@ mod tests {
             .expect("JSON");
         assert_eq!(body["lastCheckedAt"], serde_json::Value::Null);
         task.abort();
+    }
+
+    /// Polls Owner state until `done` holds, so background work is observed
+    /// through the same surface the Web Admin reads.
+    async fn await_update_state(
+        client: &reqwest::Client,
+        address: &str,
+        auth: &OwnerAuth,
+        done: impl Fn(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let body: serde_json::Value = client
+                    .get(format!("http://{address}/web-admin/update"))
+                    .owner(auth)
+                    .send()
+                    .await
+                    .expect("state")
+                    .json()
+                    .await
+                    .expect("JSON");
+                if done(&body) {
+                    return body;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("App Update state deadline")
+    }
+
+    #[tokio::test]
+    async fn app_update_automatic_check_downloads_the_offered_update_but_never_restarts_into_it() {
+        let (_, newer) = update_fixture_versions();
+        let mut state = test_state().await;
+        state.release_feed = Arc::new(crate::app_update::testing::FakeReleaseFeed(
+            std::sync::Mutex::new(Ok(vec![update_release(&newer, db::CURRENT_SCHEMA_VERSION)])),
+        ));
+        let installs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        state.installer = Arc::new(crate::app_update::testing::FakeInstaller {
+            installs: installs.clone(),
+            ..Default::default()
+        });
+        let address = spawn(state.clone()).await;
+        let client = reqwest::Client::new();
+        let auth = setup_and_token(&client, &address, "auto-download-pin").await;
+        let task = tokio::spawn(crate::app_update::run(
+            state.pool.clone(),
+            state.app_update.clone(),
+            state.release_feed.clone(),
+            state.installer.clone(),
+        ));
+        let body = await_update_state(&client, &address, &auth, |body| {
+            body.get("downloadedVersion").is_some()
+        })
+        .await;
+        task.abort();
+        assert_eq!(body["downloadedVersion"], newer);
+        assert!(body.get("ready").is_none(), "{body}");
+        let restart = client
+            .post(format!("http://{address}/web-admin/update/restart"))
+            .owner(&auth)
+            .send()
+            .await
+            .expect("restart");
+        assert_eq!(restart.status(), StatusCode::CONFLICT);
+        assert_eq!(installs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let markers: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM settings WHERE key = 'app_update_restart_marker'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .expect("marker count");
+        assert_eq!(markers, 0);
+        // The Owner did not install anything: no install audit of either outcome.
+        let install_audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE event_type IN ('app_update_install', 'app_update_rollback')",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .expect("install audits");
+        assert_eq!(install_audits, 0);
+        let still: serde_json::Value = client
+            .get(format!("http://{address}/web-admin/update"))
+            .owner(&auth)
+            .send()
+            .await
+            .expect("state")
+            .json()
+            .await
+            .expect("JSON");
+        assert_eq!(
+            still["downloadedVersion"], newer,
+            "a refused restart keeps the download"
+        );
     }
 
     #[tokio::test]

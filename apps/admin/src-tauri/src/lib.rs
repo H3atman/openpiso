@@ -416,6 +416,7 @@ pub fn run() {
             tauri::async_runtime::block_on(owner_state.app_update.startup(&pool, &run_records))?;
             tauri::async_runtime::spawn(app_update::run(
                 pool.clone(), owner_state.app_update.clone(), owner_state.release_feed.clone(),
+                owner_state.installer.clone(),
             ));
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = web_admin::serve(owner_state, screen_feeds).await {
