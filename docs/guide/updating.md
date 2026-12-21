@@ -4,15 +4,15 @@ The Central Terminal updates itself from the Web Admin when you tell it to. The 
 
 ## Update the Central Terminal
 
-The Server PC needs internet to find and download an update. The Central Terminal checks for updates when it starts and every 6 hours.
+The Server PC needs internet to find and download an update. The Central Terminal checks for updates when it starts and every 6 hours, and downloads an update as soon as it finds one, so you can install it later even if the internet is down. If the check or download fails, it tries again after 15 minutes. It never installs or restarts by itself.
 
 1. Open the Web Admin.
 2. In the sidebar, find the version row, just above the owner menu at the bottom. On a phone, open the sidebar first. The row shows **App Update** and your version, or **Update available** and the new version.
 3. Click the row. The **App Update** panel opens.
 4. To check right now, click **Check now**.
-5. If an update is available, the panel shows its version and what is new in it. Click **Install**.
+5. If an update is available, the panel shows its version and what is new in it. If it says **Downloaded, ready to install**, the Central Terminal already has it. Click **Install**.
 6. The panel asks **Download v…?** If it also shows a red warning that the update raises the Schema Version, read it and tick **I understand**. See [Updates that change the database](#updates-that-change-the-database) below.
-7. Click **Download update**. The Central Terminal downloads and checks the update while the shop keeps running.
+7. Click **Download update**. The Central Terminal downloads and checks the update while the shop keeps running. If the update was already downloaded, the panel asks **Install v…?** instead; click **Confirm install**.
 8. When the panel says the update is downloaded and verified, pick a quiet moment, then click **Restart and install**.
 
 The Central Terminal closes, installs the update and opens again by itself. This takes a short time. Nothing restarts until you click **Restart and install**.

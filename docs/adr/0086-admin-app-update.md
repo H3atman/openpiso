@@ -1,6 +1,7 @@
 # ADR-0086: Owner-initiated Admin App Update from public signed GitHub releases
 
-- Status: Accepted; source-privacy decision superseded by [ADR-0087](0087-source-available-license.md);
+- Status: Accepted; Egress and Install amended 2026-12-22 (download ahead of
+  the Owner); source-privacy decision superseded by [ADR-0087](0087-source-available-license.md);
   manual-only Client superseded by [ADR-0095](0095-client-update-from-the-server-pc.md)
 - Date: 2026-10-13
 - Deciders: shop owner (product)
@@ -36,10 +37,15 @@ Source publication is now governed by ADR-0087.
 - **Signing:** the Admin updater installer is minisign-signed; the public key ships in the
   Admin config. The private key lives in GitHub secrets with an offline backup.
   Losing it strands every installed Admin.
-- **Egress:** the second sanctioned outbound call. Admin anonymously lists
-  public releases on startup and every 6 hours, and on demand. Owners can turn
-  automatic checks off in the update panel; the default is on. Nothing about
-  the shop is sent.
+- **Egress (amended 2026-12-22):** the second sanctioned outbound call. Admin
+  anonymously lists public releases on startup and every 6 hours, and on
+  demand. An automatic check that finds a newer release also downloads and
+  verifies it straight away (never a Compatible Rollback); a failed automatic
+  check or download is retried after 15 minutes instead of 6 hours. Owners can
+  turn automatic checks, and with them these downloads, off in the update
+  panel; the default is on. Nothing about the shop is sent. Reason: a shop's
+  internet is unreliable, and an update already on the Server PC can be
+  installed, and carries the Client to every PC (ADR-0095), while it is down.
 - **Compatible Rollback:** only older stable releases whose `schema_version`
   equals the database's are offered. Crossing a schema boundary backwards
   stays a Pre-Migration Backup restore (ADR-0085). The new feed starts at the
@@ -52,10 +58,14 @@ Source publication is now governed by ADR-0087.
 - **Surface:** owner-authenticated web-admin routes on `:8080` only, never on
   `:3210`. Rust checks, verifies, gates, and installs; the browser shows
   state and sends intents.
-- **Install (amended 2026-11-20):** NSIS `passive` in the existing
-  `currentUser` mode (no UAC, and the HKCU autostart stays valid). Download
-  and signature verification happen first while the Admin keeps serving; the
-  verified installer then waits. The installer handoff, which closes and
+- **Install (amended 2026-11-20, 2026-12-22):** NSIS `passive` in the
+  existing `currentUser` mode (no UAC, and the HKCU autostart stays valid).
+  Download and signature verification happen first while the Admin keeps
+  serving; the verified installer then waits. The download no longer waits
+  for the Owner, the restart still does: a download the Owner did not ask for
+  becomes restartable only after the Owner passes Install, with its Schema
+  Version acknowledgement, for that version, which reuses the download
+  instead of fetching it again. The installer handoff, which closes and
   relaunches the Admin, happens only when the Owner explicitly chooses
   restart. The kiosk window is hidden first. A restart marker, written at
   handoff, lets the next start report success or failure. Reason: the handoff
@@ -86,6 +96,9 @@ Source publication is now governed by ADR-0087.
 
 - Shops without internet never see updates; sideloading the NSIS installer
   stays supported.
+- The automatically downloaded update is held in memory, never on disk, so an
+  Admin restart before installing means it is downloaded again at the next
+  check. It stays offered while later checks fail.
 - Every release must record its Schema Version, so CI derives it from the
   migration table.
 - The signing key stays unchanged. A feed change requires a bridge: installs

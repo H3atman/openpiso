@@ -2950,6 +2950,18 @@ State uses camelCase:
   Startup and six-hour ticks read this persisted preference before checking;
   disabling suppresses automatic checks, not explicit Check now requests.
   GET and PUT never fetch releases. Check and preference routes never install.
+- An automatic check that offers `available` also downloads and verifies it
+  at once, unless an App Update is in progress, `ready`, awaiting restart or
+  acknowledgement, or that version is already downloaded. While it runs, GET
+  shows `download` as for an install. Afterwards state includes optional
+  `downloadedVersion: string` (omitted otherwise); it is not `ready`, and
+  restart returns `409` until the Owner installs that version through
+  `POST /web-admin/update/install`, which then returns `ready` without
+  downloading again. A failed automatic check or download is retried after 15
+  minutes; it is logged only, with no audit, Run Record result or
+  `lastResult`. Explicit Check now never downloads. The download is held in
+  memory only; while it is held, a failed check keeps offering it as
+  `available`, so install works offline.
 - POST appends `app_update_checked` with the `admin` actor, success/failure
   outcome, and `{ "error": string | null }` metadata. PUT commits
   `app_update_auto_check_changed` and `{ "enabled": bool }` atomically with the
@@ -2973,8 +2985,9 @@ Install and Compatible Rollback:
 - After successful preparation, state includes optional
   `ready: { "targetVersion": string, "rollback": bool }` until restart; it is
   omitted otherwise. The verified installer is held in memory only, so an
-  Admin restart by other means discards it. Preparing again replaces it (and
-  clears it at the start of the new download).
+  Admin restart by other means discards it. Preparing the same target again
+  reuses it; preparing another target replaces it (and clears it at the start
+  of the new download).
 - The Installer seam is two-phase: `prepare(Release, rollback, progress)`
   downloads/verifies and returns a `PreparedInstall`, which Rust parks as
   `ready`. Only `POST /web-admin/update/restart` commits the restart marker
