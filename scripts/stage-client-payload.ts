@@ -9,7 +9,14 @@
 // that public key: the override is for test builds only, and a release whose
 // Guard carries another key rejects every update.
 //
+// `reuse` stages the previous release's Client installer and its signature
+// instead, when the Client's build inputs did not change (ADR-0095's skip
+// rule). It never signs: it copies both only when the signature already
+// verifies against the Admin's public key, and stages nothing otherwise.
+// There is no Guard executable to check; a changed key counts as a change.
+//
 //   bun run scripts/stage-client-payload.ts <client-installer> <guard-exe> <out-dir>
+//   bun run scripts/stage-client-payload.ts reuse <client-installer> <signature> <out-dir>
 import { mkdir } from "node:fs/promises";
 import { createPublicKey, verify } from "node:crypto";
 import { join, resolve } from "node:path";
@@ -63,6 +70,28 @@ async function releasePubkey(): Promise<string> {
   return pubkey;
 }
 
+/** Stages a Client installer and its existing signature, after checking the
+ *  signature verifies against `pubkey`. */
+export async function stageReused(
+  clientInstaller: string,
+  signature: string,
+  outDir: string,
+  pubkey: string,
+): Promise<void> {
+  const installer = await Bun.file(clientInstaller).bytes();
+  const sig = await Bun.file(signature).text();
+  if (!installer.length || !signatureVerifies(installer, sig, pubkey))
+    throw new Error(
+      `The previous Client installer's signature does not verify against the Admin's updater public key: ${clientInstaller}`,
+    );
+  await mkdir(outDir, { recursive: true });
+  await Bun.write(join(outDir, "client-setup.exe"), installer);
+  await Bun.write(join(outDir, "client-setup.exe.sig"), sig);
+  console.info(
+    `Staged ${clientInstaller} and its verified signature unchanged`,
+  );
+}
+
 async function stage(
   clientInstaller: string,
   guardExe: string,
@@ -106,10 +135,21 @@ async function stage(
 }
 
 if (import.meta.main) {
-  const [clientInstaller, guardExe, outDir] = Bun.argv.slice(2);
-  if (!clientInstaller || !guardExe || !outDir)
-    throw new Error(
-      "Usage: stage-client-payload.ts <client-installer> <guard-exe> <out-dir>",
+  const args = Bun.argv.slice(2);
+  if (args[0] === "reuse" && args.length === 4) {
+    const [, clientInstaller, signature, outDir] = args;
+    await stageReused(
+      clientInstaller,
+      signature,
+      outDir,
+      await releasePubkey(),
     );
-  await stage(clientInstaller, guardExe, outDir);
+  } else if (args.length === 3) {
+    const [clientInstaller, guardExe, outDir] = args;
+    await stage(clientInstaller, guardExe, outDir);
+  } else {
+    throw new Error(
+      "Usage: stage-client-payload.ts <client-installer> <guard-exe> <out-dir> | reuse <client-installer> <signature> <out-dir>",
+    );
+  }
 }

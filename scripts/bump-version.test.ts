@@ -21,6 +21,7 @@ const assets = [
   "OpenPiso.Central.Terminal_0.11.6_x64-setup.exe",
   "OpenPiso.Central.Terminal_0.11.6_x64-setup.exe.sig",
   "OpenPiso.Client_0.11.6_x64-setup.exe",
+  "OpenPiso.Client_0.11.6_x64-setup.exe.sig",
   "latest.json",
   "release.json",
 ];
@@ -580,6 +581,17 @@ describe("release watch", () => {
     ]);
   });
 
+  test("accepts a Client carried unchanged from an earlier release", async () => {
+    const { options } = await pushed(
+      view({
+        assets: assets
+          .map((name) => name.replace("Client_0.11.6", "Client_0.11.4"))
+          .map((name) => ({ name })),
+      }),
+    );
+    await release(options);
+  });
+
   test("--no-watch pushes without watching", async () => {
     const { options, commands } = await pushed(() => null, { noWatch: true });
     await release(options);
@@ -684,6 +696,24 @@ describe("release watch", () => {
         ),
       }),
       "unexpected: OpenPiso Client_0.11.6_x64-setup.exe",
+    ],
+    [
+      "Client installer without its signature",
+      view({
+        assets: assets
+          .filter((name) => name !== "OpenPiso.Client_0.11.6_x64-setup.exe.sig")
+          .map((name) => ({ name })),
+      }),
+      "missing: OpenPiso.Client_0.11.6_x64-setup.exe.sig",
+    ],
+    [
+      "Client newer than the release",
+      view({
+        assets: assets
+          .map((name) => name.replace("Client_0.11.6", "Client_0.11.7"))
+          .map((name) => ({ name })),
+      }),
+      "unexpected: OpenPiso.Client_0.11.7_x64-setup.exe",
     ],
     [
       "wrong feed URL",
