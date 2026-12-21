@@ -1290,6 +1290,8 @@ export interface AppUpdateState {
   download?: { targetVersion: string; percent: number };
   /** A downloaded, verified installer waiting for the Owner's restart. */
   ready?: { targetVersion: string; rollback: boolean };
+  /** Downloaded by an automatic check; Install still applies its gates. */
+  downloadedVersion?: string;
   lastResult?: { from: string; to: string; ok: boolean };
 }
 
