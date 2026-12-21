@@ -28,6 +28,10 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+# Screen Monitoring (ADR-0094): the outbound capture socket and the JPEG
+# encoder for Screen Frames. Same tungstenite version axum's `ws` brings.
+tokio-tungstenite = "0.29"
+jpeg-encoder = "0.7"
 
 [dev-dependencies]
 tempfile = "3"
@@ -47,6 +51,10 @@ windows = { version = "0.61", features = ["Win32_Security_Authorization"] }
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
   "Win32_System_LibraryLoader",
   "Win32_Security",

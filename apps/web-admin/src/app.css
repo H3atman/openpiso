@@ -24,3 +24,9 @@
     font-size: 16px;
   }
 }
+
+[data-setting]:focus {
+  outline: 2px solid var(--ring);
+  outline-offset: 4px;
+  scroll-margin-block: 1rem;
+}

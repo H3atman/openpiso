@@ -50,6 +50,7 @@ pub async fn spawn_attendance_fixture() -> AttendanceFixture {
         crate::forwarded_log::test_forwarded_log(),
         DiagnosticRequestRegistry::new(),
         crate::pending_pc::PendingPcRegistry::new(),
+        crate::screen_monitoring::ScreenFeeds::off(),
     );
     let server = tokio::spawn(async move {
         axum::serve(

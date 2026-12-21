@@ -1159,6 +1159,16 @@ audit event recording the new state in a single immediate transaction, so it
 stays answerable who revealed the surface and when. The table travels with the
 **Configuration** Backup Set.
 
+## Screen Monitoring switch (ADR-0094)
+
+The shop-wide switch lives in the existing `settings` key/value table as
+`screen_monitoring_enabled` (`'true'`/`'false'`). No migration seeds it: an
+absent row means off, so neither a fresh database nor an upgrade starts
+watching without an Owner's decision. `PUT /web-admin/screen-monitoring`
+writes the row and one `screen_monitoring_settings_updated` audit event in a
+single immediate transaction. Screen Frames are never stored: no table holds
+pictures or watching history.
+
 ## Attendance Rewards (S1 foundation, S2 earning, S3 claims/forfeiture and S4 reporting; ADR-0084 proposed)
 
 [ADR-0084](adr/0084-attendance-rewards.md) defines the separate
@@ -1199,6 +1209,11 @@ Migration `0056_attendance_earning.sql` adds the S2 earning records:
   a late Rejection Credit's original `source_at` can be earlier than
   Contributions admitted before it. Rebuild uses that first Contribution's
   stored configuration version, never a version inferred from `source_at`.
+  Migration `0065_attendance_sold_voucher_source.sql` rebuilt the table to add
+  the `sold_voucher_redeemed` source kind; its insert guard checks those cents
+  against the redeemed card's Face Value (`vouchers.sold_amount_cents`),
+  because a single-mint redemption event carries no `amount_cents` and a
+  reseller card's event carries the Reseller Price.
 - `attendance_daily_progress` has one row per Account/date. Its first admitted
   Contribution freezes configuration version, threshold, reward, and first
   source event; `capped_cents` is the only mutable Attendance projection and is

@@ -73,6 +73,10 @@ pub struct PcResponse {
     /// nonce, on its own uploader task, never on this one.
     #[serde(default)]
     diagnostic_request_nonce: Option<String>,
+    /// Screen Monitoring wanted capture state (ADR-0094). Older Admins omit
+    /// it, which reads as `off`.
+    #[serde(default)]
+    pub(crate) screen_capture: crate::screen_capture::ScreenCapture,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -127,6 +131,9 @@ struct HeartbeatRequest {
     tamper_kill_report_age_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tamper_kill_attempt_count: Option<i64>,
+    /// This Client captures for Screen Monitoring (ADR-0094); without it the
+    /// Screens page labels the PC "Client needs update".
+    screen_monitoring_supported: bool,
 }
 
 /// Per-boot MAC the client sends in the `X-OpenPiso-Mac` header on
@@ -209,7 +216,10 @@ pub async fn run(shared: Arc<SharedState>, app: AppHandle) {
         // The Diagnostic Request uploader (ADR-0078) is a third loop for the
         // same reason: it answers the owner's ask off the Heartbeat path, on
         // its own connection and cadence.
-        crate::diagnostic_request::run(Arc::clone(&shared), boot_mac),
+        crate::diagnostic_request::run(Arc::clone(&shared), boot_mac.clone()),
+        // Screen Monitoring (ADR-0094): its own outbound socket, so capture
+        // never shares the Heartbeat's authority path.
+        crate::screen_capture::run(Arc::clone(&shared), boot_mac),
         run_local_countdown(shared.clone(), app.clone()),
         run_handoff_ingest(shared, app, handoff_config_dir, handoff_main_path),
     );
@@ -304,6 +314,8 @@ async fn run_heartbeats(
                 tamper_kill_timestamp,
                 tamper_kill_report_age_ms,
                 tamper_kill_attempt_count,
+                // Only Windows has a frame source; elsewhere capture is a no-op.
+                screen_monitoring_supported: cfg!(windows),
             })
             .send()
             .await;
@@ -361,6 +373,9 @@ async fn run_heartbeats(
                             if let Some(nonce) = pc.diagnostic_request_nonce.as_deref() {
                                 crate::diagnostic_request::on_heartbeat_nonce(nonce);
                             }
+                            // Screen Monitoring rides every response, like
+                            // the nonce, and is not authority (ADR-0094).
+                            crate::screen_capture::follow(&shared, pc.screen_capture);
                             let tamper_kill_acknowledged = pc.tamper_kill_acknowledged;
                             let theme_version = pc.theme_version;
                             // While a relaunch report is pending, this is the
@@ -706,6 +721,7 @@ async fn consume_event_stream(
             buffer.drain(..delimiter_length);
 
             if let Some(pc) = parse_sse_event::<PcResponse>(&event, "pc.updated") {
+                crate::screen_capture::follow(shared, pc.screen_capture);
                 if should_defer_event_stream_snapshot(
                     *shared.pending_tamper_kill.read().await,
                     stream_generation,
@@ -1803,6 +1819,7 @@ data: {"pc_id":"pc-01","seconds_added":2100,"coin_promo_bonus_seconds":600}
             tamper_kill_timestamp: None,
             tamper_kill_report_age_ms: None,
             tamper_kill_attempt_count: None,
+            screen_monitoring_supported: true,
         })
         .expect("heartbeat request should serialize");
 
@@ -1814,6 +1831,7 @@ data: {"pc_id":"pc-01","seconds_added":2100,"coin_promo_bonus_seconds":600}
                 "client_time_unix_ms": 1_750_000_000_000_i64,
                 // Debug builds always report not applicable (ADR-0076).
                 "guard_coverage": crate::guard_client::current_heartbeat_coverage(),
+                "screen_monitoring_supported": true,
             })
         );
     }
@@ -1828,6 +1846,7 @@ data: {"pc_id":"pc-01","seconds_added":2100,"coin_promo_bonus_seconds":600}
             tamper_kill_timestamp: Some("report-name".to_owned()),
             tamper_kill_report_age_ms: Some(0),
             tamper_kill_attempt_count: Some(2),
+            screen_monitoring_supported: true,
         })
         .expect("heartbeat request should serialize");
 

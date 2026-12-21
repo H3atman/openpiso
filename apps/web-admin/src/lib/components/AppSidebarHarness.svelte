@@ -1,7 +1,8 @@
 <!-- Test-only wrapper: AppSidebar needs the provider supplied by App.svelte. -->
 <script lang="ts">
   import * as Sidebar from "./ui/sidebar/index.js";
-  import AppSidebar, { type NavItem } from "./app-sidebar.svelte";
+  import type { NavItem } from "$lib/types";
+  import AppSidebar from "./app-sidebar.svelte";
 
   let {
     items,

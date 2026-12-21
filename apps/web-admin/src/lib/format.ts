@@ -5,6 +5,7 @@ import type {
   HostReachabilityFact,
   IncidentKind,
   ReportPeriod,
+  ScreenTileFeed,
 } from "./types";
 
 const pesoFormatter = new Intl.NumberFormat("en-PH", {
@@ -375,4 +376,29 @@ export function axisLabel(bucket: ReportPeriod, value: Date): string {
   if (bucket === "day") return String(value.getUTCDate());
   const month = new Intl.DateTimeFormat("en-US", { month: "short", timeZone: "UTC" }).format(value);
   return bucket === "week" ? `${month} ${value.getUTCDate()}` : `${month} ${value.getUTCFullYear()}`;
+}
+
+/** A Screen Frame older than this no longer counts as a live picture. Grid
+ *  frames come about twice a second (ADR-0094). */
+export const SCREEN_FRAME_STALE_MS = 4000;
+
+/**
+ * Why a Screens tile shows no picture, or `null` when its newest Screen Frame
+ * is fresh. `lastFrameAt` is when the tile's newest frame arrived and
+ * `onScreenSince` when the tile last came on screen (both `Date.now()`
+ * readings, `null` while off screen). Off screen, or until a frame has had
+ * time to arrive, the tile says it is connecting rather than "No picture".
+ */
+export function screenTileReason(
+  feed: ScreenTileFeed,
+  lastFrameAt: number | null,
+  onScreenSince: number | null,
+  now: number,
+): string | null {
+  if (feed === "offline") return "Offline";
+  if (feed === "client_needs_update") return "Client needs update";
+  if (lastFrameAt !== null && now - lastFrameAt < SCREEN_FRAME_STALE_MS) return null;
+  // Off screen, a tile is not fed; it connects when scrolled back.
+  if (onScreenSince === null || now - onScreenSince < SCREEN_FRAME_STALE_MS) return "Connecting…";
+  return "No picture";
 }

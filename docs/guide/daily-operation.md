@@ -2,6 +2,18 @@
 
 This page covers what you do while the shop is open: watch your PCs, help a customer buy time, fix a PC's time by hand, and check your sales.
 
+## Find a page or setting
+
+Press `/` in Web Admin or use **Search** just above **Dashboard** in the sidebar.
+On a phone, open the sidebar first. Type a page name such as **Sales Report**
+or a setting such as **Web Admin PIN**. Tap a result or use the arrow keys and
+**Enter**. Selecting a setting opens its section and highlights it.
+Press **Escape** to clear the search and see the menu again.
+
+If **Screens** or **Diagnostics** is hidden, its result opens **Settings → Security**.
+Turn on **Screen Monitoring** to show Screens or **Diagnostics Mode** to show
+Diagnostics. Opening the search result leaves the switch unchanged.
+
 ## Watch your PCs on the Dashboard
 
 The Dashboard is the first page you see after you sign in to the Web Admin. It updates by itself every few seconds.

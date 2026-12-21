@@ -10,7 +10,7 @@
   import { BrowserRouter } from "$lib/router.svelte";
   import { IsMobile } from "$lib/hooks/is-mobile.svelte";
   import { assertUnreachable, lazy } from "$lib/utils";
-  import AppSidebar, { type NavItem } from "$lib/components/app-sidebar.svelte";
+  import AppSidebar from "$lib/components/app-sidebar.svelte";
   import * as Sidebar from "$lib/components/ui/sidebar/index.js";
   import { Separator } from "$lib/components/ui/separator/index.js";
   import BrandLogo from "$lib/components/brand-logo.svelte";
@@ -20,6 +20,7 @@
   import { applyThemeRecord, appliedThemeVersion } from "$lib/theme";
   import LayoutDashboardIcon from "@lucide/svelte/icons/layout-dashboard";
   import SettingsIcon from "@lucide/svelte/icons/settings";
+  import MonitorIcon from "@lucide/svelte/icons/monitor";
   import ActivityIcon from "@lucide/svelte/icons/activity";
   import TicketIcon from "@lucide/svelte/icons/ticket";
   import SlidersHorizontalIcon from "@lucide/svelte/icons/sliders-horizontal";
@@ -31,12 +32,13 @@
   import BellIcon from "@lucide/svelte/icons/bell";
   import StoreIcon from "@lucide/svelte/icons/store";
   import NotificationBanner from "$lib/components/NotificationBanner.svelte";
-  import type { NotificationItem } from "$lib/types";
+  import type { NavItem, NotificationItem } from "$lib/types";
 
   // Route screens load on demand so the login screen — and each first
   // paint after it — ships only the code that screen needs, instead of one
   // bundle containing every admin page.
   const DashboardPage = lazy(() => import("$lib/pages/DashboardPage.svelte"));
+  const ScreensPage = lazy(() => import("$lib/pages/ScreensPage.svelte"));
   const SettingsPage = lazy(() => import("$lib/pages/SettingsPage.svelte"));
   const VouchersPage = lazy(() => import("$lib/pages/VouchersPage.svelte"));
   const ResellersPage = lazy(() => import("$lib/pages/ResellersPage.svelte"));
@@ -65,6 +67,10 @@
   // was already in flight when a local toggle landed drops its own, older
   // answer instead of flipping the flag back (ADR-0081).
   let diagnosticsModeGeneration = 0;
+  // Shop-wide Screen Monitoring switch (ADR-0094): the Screens page is hidden
+  // while it is off. Same ownership and generation rule as Diagnostics Mode.
+  let screenMonitoring = $state<boolean | null>(null);
+  let screenMonitoringGeneration = 0;
   const router = new BrowserRouter();
   const isMobile = new IsMobile();
 
@@ -74,6 +80,14 @@
 
   const navItems = $derived<NavItem[]>([
     { id: "/admin/dashboard", title: "Dashboard", icon: LayoutDashboardIcon },
+    ...(screenMonitoring !== null
+      ? [{
+          id: "/admin/screens",
+          title: "Screens",
+          icon: MonitorIcon,
+          enableInSecurity: screenMonitoring ? undefined : "Screen Monitoring",
+        } satisfies NavItem]
+      : []),
     { id: "/admin/vouchers", title: "Vouchers", icon: TicketIcon, group: "Money" },
     { id: "/admin/resellers", title: "Resellers", icon: StoreIcon, group: "Money" },
     {
@@ -109,18 +123,14 @@
         title: section.label,
       })),
     },
-    // Directly after Settings in the System group (ADR-0081), and only while
-    // Diagnostics Mode is on — the flag is visibility, so the sidebar item is
-    // visibility too.
-    ...(diagnosticsMode === true
-      ? [
-          {
-            id: "/admin/diagnostics",
-            title: "Diagnostics",
-            icon: ActivityIcon,
-            group: "System",
-          },
-        ]
+    ...(diagnosticsMode !== null
+      ? [{
+          id: "/admin/diagnostics",
+          title: "Diagnostics",
+          icon: ActivityIcon,
+          group: "System",
+          enableInSecurity: diagnosticsMode ? undefined : "Diagnostics Mode",
+        } satisfies NavItem]
       : []),
   ]);
 
@@ -141,7 +151,41 @@
           : navItems.find((item) => item.id === activeNavId)?.title ?? "OpenPiso",
   );
 
-  function selectNav(event: MouseEvent, path: string) {
+  // A search jump belongs to one navigation, including repeat visits to
+  // the current section. Back/Forward and normal links start at the top.
+  let jump = $state.raw<{ route: Route; target: string }>();
+
+  $effect(() => {
+    const main = mainElement;
+    if (!main || !jump || jump.route !== router.route) return;
+    const { target } = jump;
+
+    // The route chunk and some settings load asynchronously.
+    const cancel = () => {
+      observer.disconnect();
+      window.removeEventListener("keydown", cancel, true);
+      window.removeEventListener("pointerdown", cancel, true);
+    };
+    const reveal = () => {
+      const match = Array.from(main.querySelectorAll<HTMLElement>("[data-setting]"))
+        .find((element) => element.dataset.setting === target);
+      if (!match) return;
+      cancel();
+      match.tabIndex = -1;
+      match.addEventListener("blur", () => match.removeAttribute("tabindex"), { once: true });
+      match.focus({ preventScroll: true });
+      match.scrollIntoView?.({ block: match.clientHeight > main.clientHeight ? "start" : "center" });
+    };
+    const observer = new MutationObserver(reveal);
+    observer.observe(main, { childList: true, subtree: true });
+    // A late response must not steal focus after the owner moves on.
+    window.addEventListener("keydown", cancel, true);
+    window.addEventListener("pointerdown", cancel, true);
+    reveal();
+    return cancel;
+  });
+
+  function selectNav(event: MouseEvent, path: string, target?: string) {
     if (
       event.button !== 0 ||
       event.ctrlKey ||
@@ -152,6 +196,7 @@
 
     event.preventDefault();
     router.navigate(parseRoute(path));
+    jump = target ? { route: router.route, target } : undefined;
   }
 
   async function handleLogout() {
@@ -216,7 +261,12 @@
   $effect(() => {
     if (!authenticated) return;
     const poll = () =>
-      void Promise.all([pollTheme(), pollNotifications(), pollDiagnosticsMode()]);
+      void Promise.all([
+        pollTheme(),
+        pollNotifications(),
+        pollDiagnosticsMode(),
+        pollScreenMonitoring(),
+      ]);
     poll();
     const rootPoll = setInterval(poll, 15_000);
     return () => clearInterval(rootPoll);
@@ -269,6 +319,21 @@
     diagnosticsModeGeneration += 1;
     diagnosticsMode = enabled;
     diagnosticsModeError = "";
+  }
+
+  async function pollScreenMonitoring() {
+    const generation = ++screenMonitoringGeneration;
+    try {
+      const { enabled } = await api.getScreenMonitoring();
+      if (generation === screenMonitoringGeneration) screenMonitoring = enabled;
+    } catch {
+      // Keep the last-known value; the Diagnostics Mode poll handles sign-out.
+    }
+  }
+
+  function publishScreenMonitoring(enabled: boolean) {
+    screenMonitoringGeneration += 1;
+    screenMonitoring = enabled;
   }
 
   onMount(() => {
@@ -347,6 +412,8 @@
               {diagnosticsModeError}
               onDiagnosticsModeChange={publishDiagnosticsMode}
               onRetryDiagnosticsMode={pollDiagnosticsMode}
+              {screenMonitoring}
+              onScreenMonitoringChange={publishScreenMonitoring}
             />
           {/await}
         {:else if router.route.page === "vouchers"}
@@ -365,6 +432,16 @@
           {#await TransfersPage() then { default: Page }}
             <Page />
           {/await}
+        {:else if router.route.page === "screens"}
+          {#if screenMonitoring === true}
+            {#await ScreensPage() then { default: Page }}
+              <Page />
+            {/await}
+          {:else if screenMonitoring === false}
+            <p class="text-sm text-muted-foreground">
+              Screen Monitoring is off. Turn it on in Settings → Security.
+            </p>
+          {/if}
         {:else if router.route.page === "reports"}
           {#await ReportsPage() then { default: Page }}
             <Page />

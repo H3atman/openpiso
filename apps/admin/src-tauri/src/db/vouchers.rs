@@ -3,6 +3,7 @@ use serde_json::json;
 use sqlx::{Sqlite, SqlitePool};
 use uuid::Uuid;
 
+use super::{attendance, attendance_earning};
 use crate::{
     audit::{self, NewAuditEvent},
     errors::{AppError, AppResult},
@@ -271,25 +272,27 @@ pub async fn redeem_voucher(
     )
     .await?;
 
-    // Batch-sold vouchers recognise cash at redemption (ADR-0040):
-    // sold_voucher_redeemed carries cash_flag = true and the cash amount, which
-    // is the batch's Reseller Price when it has one, else the card's Face Value
-    // (ADR-0093). Single-mint sold vouchers keep cash_flag = false (cash was
-    // booked at mint).
-    let is_batch_sold = batch_id.is_some() && kind == "sold";
-    let (sold_amount, reseller_id) = if is_batch_sold {
-        sqlx::query_as::<_, (i64, Option<String>)>(
-            "SELECT COALESCE(b.reseller_price_cents, v.sold_amount_cents), b.reseller_id
-             FROM vouchers v JOIN voucher_batches b ON b.id = v.batch_id
+    // A sold card's cash is the batch's Reseller Price when it has one, else
+    // the card's Face Value (ADR-0093). Batch-sold vouchers recognise that cash
+    // at redemption (ADR-0040): sold_voucher_redeemed carries cash_flag = true
+    // and the amount. Single-mint sold vouchers keep cash_flag = false (cash
+    // was booked at mint). Attendance counts the Face Value either way.
+    let is_sold = kind == "sold";
+    let is_batch_sold = batch_id.is_some() && is_sold;
+    let (cash_amount_cents, face_value_cents, reseller_id) = if is_sold {
+        sqlx::query_as::<_, (i64, i64, Option<String>)>(
+            "SELECT COALESCE(b.reseller_price_cents, v.sold_amount_cents),
+                    v.sold_amount_cents, b.reseller_id
+             FROM vouchers v LEFT JOIN voucher_batches b ON b.id = v.batch_id
              WHERE v.id = ?",
         )
         .bind(&voucher_id)
         .fetch_one(&mut *transaction)
         .await?
     } else {
-        (0, None)
+        (0, 0, None)
     };
-    let event_type = if kind == "sold" {
+    let event_type = if is_sold {
         "sold_voucher_redeemed"
     } else {
         "promo_voucher_redeemed"
@@ -303,7 +306,7 @@ pub async fn redeem_voucher(
     event.actor_account_id = Some(account_id);
     event.account_id = Some(account_id);
     event.pc_id = Some(pc_id);
-    event.amount_cents = is_batch_sold.then_some(sold_amount);
+    event.amount_cents = is_batch_sold.then_some(cash_amount_cents);
     event.seconds_delta = Some(seconds_value);
     event.points_delta_centi = Some(points_value_centi);
     event.cash_flag = is_batch_sold;
@@ -326,7 +329,7 @@ pub async fn redeem_voucher(
          RETURNING redeemed_at",
     )
     .bind(account_id)
-    .bind(audit_event_id)
+    .bind(&audit_event_id)
     .bind(&voucher_id)
     .fetch_optional(&mut *transaction)
     .await?;
@@ -338,6 +341,34 @@ pub async fn redeem_voucher(
         return Err(AppError::Conflict(
             "voucher has already been redeemed".to_owned(),
         ));
+    }
+
+    // Sold-voucher Attendance earning commits with the redemption, after the
+    // card links its audit event so the contribution guard can verify the
+    // amount (ADR-0084). Promo vouchers and a disabled feature write nothing.
+    if is_sold {
+        let source_at = chrono::Utc::now();
+        let offset = attendance::host_offset();
+        if let Some(qualification) =
+            attendance::qualify_source(&mut transaction, source_at, offset).await?
+        {
+            attendance_earning::record_earning(
+                &mut transaction,
+                attendance_earning::EarningInput {
+                    account_id,
+                    source_audit_event_id: &audit_event_id,
+                    source_kind: attendance::SourceKind::SoldVoucher,
+                    cents: face_value_cents,
+                    source_at,
+                    offset,
+                    earning_date: qualification.earning_date,
+                    award: qualification.award,
+                    original_rejection_audit_event_id: None,
+                    trigger_pc_id: Some(pc_id),
+                },
+            )
+            .await?;
+        }
     }
 
     transaction.commit().await?;
@@ -808,6 +839,104 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(audit, (0, 600, 1));
+        Ok(())
+    }
+
+    async fn account_contributions(
+        pool: &SqlitePool,
+        account_id: &str,
+    ) -> AppResult<Vec<(String, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT source_kind, cents FROM attendance_contributions WHERE account_id = ?",
+        )
+        .bind(account_id)
+        .fetch_all(pool)
+        .await?)
+    }
+
+    async fn account_check_ins(pool: &SqlitePool, account_id: &str) -> AppResult<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT COUNT(*) FROM attendance_check_ins WHERE account_id = ?")
+                .bind(account_id)
+                .fetch_one(pool)
+                .await?,
+        )
+    }
+
+    #[tokio::test]
+    async fn sold_voucher_redemption_earns_attendance_but_promo_does_not() -> AppResult<()> {
+        let pool = test_pool().await?;
+        crate::test_utils::enable_attendance(&pool, 2, chrono::Utc::now(), 1_000, 3_600).await?;
+        let buyer = test_account(&pool, "sold-attendance").await?;
+        let promo_user = test_account(&pool, "promo-attendance").await?;
+        let mint = |sold_amount_cents| CreateVoucherInput {
+            prefix: None,
+            suffix_length: None,
+            seconds_value: 600,
+            points_value_centi: 0,
+            sold_amount_cents: Some(sold_amount_cents),
+            expires_at: None,
+        };
+        let sold = create_voucher(&pool, &mint(1_000)).await?;
+        let promo = create_voucher(&pool, &mint(0)).await?;
+
+        redeem_voucher(&pool, &buyer.id, "pc-01", &sold.code).await?;
+        redeem_voucher(&pool, &promo_user.id, "pc-02", &promo.code).await?;
+
+        assert_eq!(
+            account_contributions(&pool, &buyer.id).await?,
+            vec![("sold_voucher_redeemed".to_owned(), 1_000)]
+        );
+        assert_eq!(account_check_ins(&pool, &buyer.id).await?, 1);
+        assert!(account_contributions(&pool, &promo_user.id)
+            .await?
+            .is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reseller_voucher_contributes_its_face_value() -> AppResult<()> {
+        let pool = test_pool().await?;
+        crate::test_utils::enable_attendance(&pool, 2, chrono::Utc::now(), 2_000, 3_600).await?;
+        let reseller = crate::db::resellers::create_reseller(
+            &pool,
+            &crate::db::resellers::ResellerInput {
+                name: "Aling Nena".to_owned(),
+                note: None,
+            },
+        )
+        .await?;
+        let batch = crate::db::create_voucher_batch(
+            &pool,
+            &crate::models::CreateVoucherBatchInput {
+                prefix: "NENA".to_owned(),
+                suffix_length: None,
+                count: 1,
+                seconds_value: 600,
+                points_value_centi: 0,
+                cash_amount_cents: Some(2_500),
+                expires_at: None,
+                reseller_id: Some(reseller.id),
+                reseller_price_cents: Some(1_500),
+            },
+        )
+        .await?;
+        let card = crate::db::get_voucher_batch(&pool, &batch.id)
+            .await?
+            .vouchers[0]
+            .code
+            .clone();
+        let buyer = test_account(&pool, "reseller-attendance").await?;
+
+        redeem_voucher(&pool, &buyer.id, "pc-01", &card).await?;
+
+        // Attendance counts the 2,500 Face Value the customer paid, not the
+        // 1,500 Reseller Price the shop received, so it crosses 2,000.
+        assert_eq!(
+            account_contributions(&pool, &buyer.id).await?,
+            vec![("sold_voucher_redeemed".to_owned(), 2_500)]
+        );
+        assert_eq!(account_check_ins(&pool, &buyer.id).await?, 1);
         Ok(())
     }
 

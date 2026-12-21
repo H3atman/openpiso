@@ -76,6 +76,7 @@ pub struct AttendanceSettingsUpdate {
 pub enum SourceKind {
     AcceptedCoin,
     RejectionCredit,
+    SoldVoucher,
 }
 
 impl SourceKind {
@@ -83,6 +84,7 @@ impl SourceKind {
         match self {
             Self::AcceptedCoin => "coin_accepted",
             Self::RejectionCredit => "rejection_credit",
+            Self::SoldVoucher => "sold_voucher_redeemed",
         }
     }
 }

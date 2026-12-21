@@ -30,6 +30,8 @@
   }
 
   void loadDiagnosticsMode();
+
+  let screenMonitoring = $state<boolean | null>(false);
 </script>
 
 <Tooltip.Provider>
@@ -39,6 +41,8 @@
     {onSelectSection}
     {diagnosticsMode}
     {diagnosticsModeError}
+    {screenMonitoring}
+    onScreenMonitoringChange={(enabled) => (screenMonitoring = enabled)}
     onDiagnosticsModeChange={(enabled) => {
       diagnosticsMode = enabled;
       diagnosticsModeError = "";

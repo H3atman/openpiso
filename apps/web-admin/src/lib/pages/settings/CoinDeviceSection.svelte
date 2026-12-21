@@ -394,7 +394,7 @@
         <div class="space-y-4">
           <h4 class="text-sm font-semibold">Connection</h4>
           <div class="grid gap-4 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
-            <div class="grid content-start gap-1.5">
+            <div data-setting="coin-com-port" class="grid content-start gap-1.5">
               <label class="text-sm font-medium" for="coin-com-port">COM Port</label>
               <div class="flex gap-2 max-sm:flex-col">
                 <NativeSelect
@@ -491,7 +491,7 @@
         <!-- The border lives on a wrapper: a fieldset's top border would be
              interrupted by its visible legend. -->
         <div class="border-t pt-6">
-        <fieldset class="min-w-0 space-y-4" disabled={calibrationRequired}>
+        <fieldset data-setting="pulse-map" class="min-w-0 space-y-4" disabled={calibrationRequired}>
           <legend class="text-sm font-semibold">Pulse Map</legend>
           <div class="flex flex-wrap items-start justify-between gap-3">
             <div class="min-w-0 flex-1 basis-60">

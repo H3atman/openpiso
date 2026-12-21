@@ -221,6 +221,7 @@
 {/snippet}
 
 <SettingsCard
+  searchKey="telegram-bot"
   title={connected ? "Connected bot" : "Connect a bot"}
   description="Alerts go to one private Telegram chat that you choose."
 >

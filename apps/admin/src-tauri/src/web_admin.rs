@@ -214,7 +214,9 @@ impl FromRef<OwnerServerState> for SqlitePool {
 /// buries real denials. An unauthenticated read reveals nothing (the 401 is
 /// returned before any handler runs), so there is nothing to audit.
 pub struct OwnerSession {
-    token: String,
+    /// The cookie token; Screen Monitoring re-checks it while its socket is
+    /// open.
+    pub(crate) token: String,
 }
 
 /// Why an Owner Session check refused a request.
@@ -312,7 +314,15 @@ where
     }
 }
 
-pub async fn serve(state: OwnerServerState) -> Result<(), String> {
+pub async fn serve(
+    state: OwnerServerState,
+    screen_feeds: crate::screen_monitoring::ScreenFeeds,
+) -> Result<(), String> {
+    let screen_router = crate::screen_monitoring::owner_router(
+        state.pool.clone(),
+        state.owner_tokens.clone(),
+        screen_feeds,
+    );
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", 8080))
         .await
         .map_err(|error| format!("could not bind 0.0.0.0:8080: {error}"))?;
@@ -321,7 +331,9 @@ pub async fn serve(state: OwnerServerState) -> Result<(), String> {
     // a forwarded header — is the correct source.
     axum::serve(
         listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        router(state)
+            .merge(screen_router)
+            .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await
     .map_err(|error| error.to_string())
@@ -3840,6 +3852,7 @@ mod tests {
             crate::forwarded_log::test_forwarded_log(),
             state.diagnostic_requests.clone(),
             state.pending_pcs.clone(),
+            crate::screen_monitoring::ScreenFeeds::off(),
         );
         tokio::spawn(async move {
             axum::serve(

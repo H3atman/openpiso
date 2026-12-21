@@ -38,6 +38,8 @@ import type {
   DetectedSerialPort,
   DetectedTelegramChat,
   DiagnosticsMode,
+  ScreenMonitoring,
+  ScreenTile,
   EconomySettings,
   EconomySettingsInput,
   HostDiagnostics,
@@ -1059,6 +1061,89 @@ export function setDiagnosticsMode(enabled: boolean): Promise<DiagnosticsMode> {
     method: "PUT",
     body: JSON.stringify({ enabled }),
   });
+}
+
+/// `GET /web-admin/screen-monitoring` — the shop-wide Screen Monitoring switch
+/// (ADR-0094), off by default.
+export function getScreenMonitoring(): Promise<ScreenMonitoring> {
+  return request<ScreenMonitoring>("/web-admin/screen-monitoring");
+}
+
+/// `PUT /web-admin/screen-monitoring` — flip the switch. Owner Session only,
+/// audited; turning it off ends every Screen Feed at once.
+export function setScreenMonitoring(enabled: boolean): Promise<ScreenMonitoring> {
+  return request<ScreenMonitoring>("/web-admin/screen-monitoring", {
+    method: "PUT",
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+/// `GET /web-admin/screens` — one tile per visible PC, in name order, each
+/// saying whether it can show a Screen Feed. `403` while the switch is off.
+export function getScreenTiles(): Promise<ScreenTile[]> {
+  return request<ScreenTile[]>("/web-admin/screens");
+}
+
+/** What the Screens page hears from its viewer socket. */
+export interface ScreenFeedHandlers {
+  /** A frame of `pcId` decoded; the caller now owns (and revokes) `url`. */
+  onFrame: (pcId: string, url: string) => void;
+  /** The socket is open: report what is on screen. */
+  onOpen?: () => void;
+  /** The Admin closed the feed (switch off, Owner Session ended) or it dropped. */
+  onEnd: () => void;
+}
+
+/** The open viewer socket. */
+export interface ScreenFeed {
+  /** Report the tiles on screen and the enlarged PC; ignored until open. */
+  report: (visible: string[], enlarged: string | null) => void;
+  close: () => void;
+}
+
+async function decodeJpeg(url: string): Promise<void> {
+  const image = new Image();
+  image.src = url;
+  await image.decode();
+}
+
+/// `GET /web-admin/screens/feed` — the Screens page's one viewer socket
+/// (ADR-0094). Frames arrive as `[id length: u8][PC id][JPEG]`. Newest frame
+/// wins: the Admin sends a PC's next frame only once this one is
+/// acknowledged, so each is acknowledged after decoding, whether or not it
+/// decoded. Only decoded frames reach `onFrame`, so a bad one never replaces
+/// the last good picture. `decode` is replaceable for tests.
+export function openScreenFeed(
+  handlers: ScreenFeedHandlers,
+  decode: (url: string) => Promise<void> = decodeJpeg,
+): ScreenFeed {
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  const socket = new WebSocket(`${scheme}://${location.host}/web-admin/screens/feed`);
+  socket.binaryType = "arraybuffer";
+  const send = (message: unknown) => {
+    if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+  };
+  socket.onopen = () => handlers.onOpen?.();
+  socket.onclose = () => handlers.onEnd();
+  socket.onmessage = async (event: MessageEvent<ArrayBuffer>) => {
+    const bytes = new Uint8Array(event.data);
+    const idLength = bytes[0];
+    const pcId = new TextDecoder().decode(bytes.subarray(1, 1 + idLength));
+    const url = URL.createObjectURL(
+      new Blob([bytes.subarray(1 + idLength)], { type: "image/jpeg" }),
+    );
+    try {
+      await decode(url);
+      handlers.onFrame(pcId, url);
+    } catch {
+      URL.revokeObjectURL(url);
+    }
+    send({ ack: pcId });
+  };
+  return {
+    report: (visible, enlarged) => send({ visible, enlarged }),
+    close: () => socket.close(),
+  };
 }
 
 /// `GET /web-admin/shop-rate` — the active owner-configured paid-time exchange.

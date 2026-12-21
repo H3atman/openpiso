@@ -19,6 +19,7 @@ pub mod rates;
 pub mod redemption_tiers;
 pub mod rejection_credits;
 pub mod resellers;
+pub mod screen_monitoring;
 pub mod settings;
 pub mod shop_hours;
 pub mod tamper;
@@ -370,6 +371,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         64,
         include_str!("../../migrations/0064_reseller_collections.sql"),
+    ),
+    (
+        65,
+        include_str!("../../migrations/0065_attendance_sold_voucher_source.sql"),
     ),
     (
         66,

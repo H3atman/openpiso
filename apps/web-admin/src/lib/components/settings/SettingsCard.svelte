@@ -10,6 +10,7 @@
    */
   let {
     title,
+    searchKey,
     description,
     actions,
     footer,
@@ -18,6 +19,7 @@
     class: className,
   }: {
     title: string;
+    searchKey?: string;
     /** One or two sentences under the title; a snippet when it needs markup. */
     description?: string | Snippet;
     /** Header-side status or controls (a toggle, a pill, an Add button). */
@@ -34,7 +36,7 @@
   const headingId = `settings-card-${uid}`;
 </script>
 
-<section class={cn("min-w-0 rounded-lg border bg-card", className)} aria-labelledby={headingId}>
+<section data-setting={searchKey ?? title} class={cn("min-w-0 rounded-lg border bg-card", className)} aria-labelledby={headingId}>
   <header class="flex flex-wrap items-start justify-between gap-x-6 gap-y-3 border-b px-4 py-4 md:px-6">
     <div class="min-w-0 flex-1 basis-60">
       <h3 id={headingId} class="leading-snug font-semibold">{title}</h3>

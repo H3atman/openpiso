@@ -117,3 +117,85 @@ describe("Owner Session CSRF handling", () => {
     expect(new Headers(init?.headers).get("Content-Type")).toBeNull();
   });
 });
+
+describe("Screen Feed socket", () => {
+  /** A stand-in for the browser WebSocket the feed opens. */
+  class FakeSocket {
+    static last: FakeSocket;
+    readyState = 0;
+    binaryType = "";
+    sent: string[] = [];
+    onopen: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    onmessage: ((event: { data: ArrayBuffer }) => void) | null = null;
+    constructor(readonly url: string) {
+      FakeSocket.last = this;
+    }
+    send(text: string) {
+      this.sent.push(text);
+    }
+    close() {}
+    open() {
+      this.readyState = 1;
+      this.onopen?.();
+    }
+  }
+
+  /** `[id length][PC id][JPEG]`, as the Admin sends a Screen Frame. */
+  function frame(pcId: string, jpeg: string): ArrayBuffer {
+    const id = new TextEncoder().encode(pcId);
+    const body = new TextEncoder().encode(jpeg);
+    return new Uint8Array([id.length, ...id, ...body]).buffer;
+  }
+
+  let revoked: string[];
+  beforeEach(() => {
+    revoked = [];
+    let next = 0;
+    vi.stubGlobal("WebSocket", Object.assign(FakeSocket, { OPEN: 1 }));
+    URL.createObjectURL = () => `blob:${++next}`;
+    URL.revokeObjectURL = (url: string) => void revoked.push(url);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("reports only once open, and acknowledges each frame after it is decoded", async () => {
+    const api = await freshApi();
+    const shown: [string, string][] = [];
+    const feed = api.openScreenFeed(
+      { onFrame: (pcId, url) => shown.push([pcId, url]), onEnd: () => {} },
+      async () => {},
+    );
+    feed.report(["pc-01"], null);
+    const socket = FakeSocket.last;
+    socket.open();
+    feed.report(["pc-01"], "pc-02");
+    socket.onmessage?.({ data: frame("pc-01", "jpeg") });
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(2));
+
+    expect(socket.url).toMatch(/^ws:\/\/.*\/web-admin\/screens\/feed$/);
+    expect(socket.sent).toEqual([
+      JSON.stringify({ visible: ["pc-01"], enlarged: "pc-02" }),
+      JSON.stringify({ ack: "pc-01" }),
+    ]);
+    expect(shown).toEqual([["pc-01", "blob:1"]]);
+  });
+
+  it("acknowledges a frame that fails to decode but never shows it", async () => {
+    const api = await freshApi();
+    const shown: string[] = [];
+    api.openScreenFeed(
+      { onFrame: (_pcId, url) => shown.push(url), onEnd: () => {} },
+      async () => {
+        throw new Error("not a JPEG");
+      },
+    );
+    const socket = FakeSocket.last;
+    socket.open();
+    socket.onmessage?.({ data: frame("pc-01", "garbage") });
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
+
+    expect(socket.sent).toEqual([JSON.stringify({ ack: "pc-01" })]);
+    expect(shown).toEqual([]);
+    expect(revoked).toEqual(["blob:1"]);
+  });
+});

@@ -2,7 +2,7 @@
 	import * as Sidebar from "$lib/components/ui/sidebar/index.js";
 	import * as Collapsible from "$lib/components/ui/collapsible/index.js";
 	import ChevronRightIcon from "@lucide/svelte/icons/chevron-right";
-	import type { NavItem } from "./app-sidebar.svelte";
+	import type { NavItem } from "$lib/types";
 
 	let {
 		items,
