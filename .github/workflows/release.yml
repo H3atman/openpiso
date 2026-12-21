@@ -26,9 +26,11 @@ jobs:
       RELEASE_TAG: ${{ github.ref_name }}
       BUNDLE_DIR: target/x86_64-pc-windows-msvc/release/bundle/nsis
     steps:
+      # Full history and tags: the Client skip rule diffs against the previous release's tag.
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -50,6 +52,7 @@ jobs:
           if [ -n "$previous_tag" ]; then
             gh release download "$previous_tag" --repo "$RELEASE_REPOSITORY" --pattern release.json --dir release/previous
             echo "PREVIOUS_METADATA=release/previous/release.json" >> "$GITHUB_ENV"
+            echo "PREVIOUS_TAG=$previous_tag" >> "$GITHUB_ENV"
           else
             echo "PREVIOUS_METADATA=-" >> "$GITHUB_ENV"
           fi
@@ -69,10 +72,43 @@ jobs:
       - name: Build bundled web admin
         run: bun run build:web-admin
 
+      # ADR-0095's skip rule: when nothing the Client build reads changed since
+      # the previous release, carry that release's Client installer and its
+      # .sig unchanged, staged only once the signature verifies against the
+      # Admin's public key; nothing is signed here. Any other outcome (changed,
+      # no previous release, missing asset, failed check, error) stages
+      # nothing, and the Client is built and signed fresh below.
+      - name: Reuse the previous release's Client when unchanged
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          reuse() {
+            test -n "${PREVIOUS_TAG:-}" || { echo "No previous release"; return 1; }
+            decision=$(bun run scripts/client-build-changed.ts "$PREVIOUS_TAG" "$RELEASE_TAG") || return 1
+            echo "Client build inputs since $PREVIOUS_TAG: $decision"
+            test "$decision" = unchanged || return 1
+            mkdir -p release/previous-client
+            gh release download "$PREVIOUS_TAG" --repo "$RELEASE_REPOSITORY" --pattern 'OpenPiso.Client_*_x64-setup.exe*' --dir release/previous-client || return 1
+            installers=(release/previous-client/OpenPiso.Client_*_x64-setup.exe)
+            if [ "${#installers[@]}" -ne 1 ] || [ ! -f "${installers[0]}" ] || [ ! -f "${installers[0]}.sig" ]; then
+              echo "$PREVIOUS_TAG has no single Client installer with its .sig"
+              return 1
+            fi
+            bun run scripts/stage-client-payload.ts reuse "${installers[0]}" "${installers[0]}.sig" dist/client-update || return 1
+            echo "CLIENT_INSTALLER=${installers[0]}" >> "$GITHUB_ENV"
+          }
+          if reuse; then
+            echo "CLIENT_REUSED=true" >> "$GITHUB_ENV"
+          else
+            rm -rf dist/client-update
+            echo "Building the Client fresh"
+          fi
+
       # The Client is built first: the Admin installer carries it (ADR-0095).
       # Its Guard compiles in the Admin's updater public key; the staging step
       # below refuses the test-only OPENPISO_UPDATE_PUBKEY override.
       - name: Build Client NSIS installer with Guard service
+        if: env.CLIENT_REUSED != 'true'
         uses: tauri-apps/tauri-action@v0
         with:
           projectPath: apps/client
@@ -81,12 +117,18 @@ jobs:
 
       # Checks the bundled Guard carries the Admin's updater public key, signs
       # the Client installer with the Admin's updater key, and verifies the
-      # signature against that public key before bundling.
+      # signature against that public key before bundling. The signature is
+      # also published beside the installer, so a later release can reuse both.
       - name: Stage the signed Client payload for the Admin installer
+        if: env.CLIENT_REUSED != 'true'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: bun run scripts/stage-client-payload.ts "$BUNDLE_DIR/OpenPiso Client_${RELEASE_TAG#v}_x64-setup.exe" target/release/client-guard.exe dist/client-update
+        run: |
+          client_installer="$BUNDLE_DIR/OpenPiso Client_${RELEASE_TAG#v}_x64-setup.exe"
+          bun run scripts/stage-client-payload.ts "$client_installer" target/release/client-guard.exe dist/client-update
+          cp dist/client-update/client-setup.exe.sig "$client_installer.sig"
+          echo "CLIENT_INSTALLER=$client_installer" >> "$GITHUB_ENV"
 
       # No release inputs: tauri-action builds/signs only; publication is explicit below.
       - name: Build signed Admin NSIS installer
@@ -118,6 +160,6 @@ jobs:
           fi
           version="${RELEASE_TAG#v}"
           installer="$BUNDLE_DIR/OpenPiso Central Terminal_${version}_x64-setup.exe"
-          client_installer="$BUNDLE_DIR/OpenPiso Client_${version}_x64-setup.exe"
-          gh release upload "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --clobber "$installer" "$installer.sig" "$client_installer" release/publish/latest.json release/publish/release.json
+          # A reused Client keeps its own (older) version in its file name.
+          gh release upload "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --clobber "$installer" "$installer.sig" "$CLIENT_INSTALLER" "$CLIENT_INSTALLER.sig" release/publish/latest.json release/publish/release.json
           gh release edit "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --title "OpenPiso $RELEASE_TAG" --notes-file release/publish/release-body.md --prerelease=false --draft=false --latest
