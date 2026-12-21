@@ -1,6 +1,6 @@
 # Updating
 
-The Central Terminal updates itself from the Web Admin when you tell it to. The Client on each PC you update by hand.
+The Central Terminal updates itself from the Web Admin when you tell it to. Each PC then updates its own Client from the Server PC, with no internet and no visit to the PC.
 
 ## Update the Central Terminal
 
@@ -55,17 +55,28 @@ Never install an older Central Terminal version over a newer one. If you need to
 
 You should now see the new version in the sidebar version row.
 
-## Update the Client on each PC
+## How the Client on each PC is updated
 
-The Client does not update itself, and the Central Terminal does not update it. Update it on each PC by hand. Do this when no one is using the PC.
+You do not update the Client yourself. The Central Terminal carries the Client that goes with it. After you update the Central Terminal, each PC gets that Client from the Server PC over your shop network.
 
-1. Download the new Client installer from the [Download](/download) page. Its file name starts with `OpenPiso.Client`.
+- A PC updates only while no one is using it: no time left and no one signed in. A PC in use updates after its session ends.
+- During the update the PC shows a full-screen "updating" cover for a short time, then the lock screen comes back.
+- Not every Central Terminal update changes the Client. When the Client is the same, the PCs do nothing.
+- The PC keeps its number, its name and its time. You do not need to approve it again.
+
+You should now see each PC's Client version in the PC list in the Web Admin. A PC that is still on another version is marked. A PC whose update did not work is marked **update failed**; it keeps working on its old Client and tries again later.
+
+On a [Diskless](/diskless) shop a PC forgets the update when it restarts, so it updates again each time it starts. To stop that, save the image once with the new Client when it suits you.
+
+### Install the Client by hand
+
+A PC needs a Client that can update itself before any of this works. Install it by hand once on each PC, or once in the image on a Diskless shop. Do the same if a PC stays marked **update failed**. Do this when no one is using the PC.
+
+1. Download the Client installer from the [Download](/download) page. Its file name starts with `OpenPiso.Client`. Its version can be older than the Central Terminal's when the Client did not change.
 2. Copy it to the PC.
 3. Double-click the installer. Windows asks for administrator permission. Choose **Yes**.
 4. Follow the installer. It replaces the old Client.
 5. Restart the PC.
-
-The PC keeps its number, its name and its time. You do not need to approve it again.
 
 You should now see the new version at the bottom of the PC's lock screen, after **Client**.
 
