@@ -9,8 +9,10 @@
 # - with no payload the poll names no version and the installer is 404;
 # - with an installer of the Admin's own version and a signature, an idle PC
 #   is named that version and both files are served byte for byte;
-# - an installer of another version, unreadable bytes, or a missing signature
-#   name no version;
+# - an installer older than the Admin (a release that carries an earlier
+#   Client unchanged) is named by its own version;
+# - an installer newer than the Admin, unreadable bytes, or a missing
+#   signature name no version;
 # - guest time (a coin) and an account sign-in each withdraw the version;
 # - a coin between the poll that named the version and the Guard's re-check
 #   is credited, the re-check names nothing, and the session runs (#68).
@@ -82,9 +84,13 @@ expect "installer bytes unchanged" "$(sha256sum <"$out/installer.bin")" "$(sha25
 expect "installer Content-Length" "$(content_length installer)" "$(stat -c %s "$installer")"
 expect "signature bytes unchanged" "$(sha256sum <"$out/signature.bin")" "$(sha256sum <"$signature")"
 
-echo "== payload of another version"
+echo "== payload older than the Admin"
 fake_installer 0.0.1
-expect "idle PC, other version" "$(poll poll-other $mac1)" absent
+expect "idle PC, older carried version" "$(poll poll-older $mac1)" 0.0.1
+
+echo "== payload newer than the Admin"
+fake_installer 99.0.0
+expect "idle PC, newer version" "$(poll poll-newer $mac1)" absent
 
 echo "== unreadable installer"
 head -c 4096 /dev/urandom >"$installer"

@@ -6,7 +6,10 @@
 # never reports. The Owner dashboard (and the PC JSON) must carry each PC's
 # last reported version and the Admin's verdict on whether it differs; an
 # Admin-side keepalive must not overwrite it; the differing PC still takes a
-# coin; reporting the Admin's version clears the mark. Screens via shot.ts.
+# coin; reporting the Admin's version clears the mark. Then the Admin carries
+# an older Client 0.0.1 (a release that changed nothing in the Client): a PC
+# reporting 0.0.1 is unmarked and one on the Admin's own version is marked,
+# without the mark claiming the Client should match the Admin. Screens via shot.ts.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -81,6 +84,25 @@ heartbeat hb-old-updated "$mac_old" 127.0.0.3 "$admin_version"
 owner_get dashboard-cleared "$owner/web-admin/dashboard"
 pc_is "old PC on the Admin's version is no longer marked" "$out/dashboard-cleared.json" "$old" \
   ".client_version == \"$admin_version\" and .client_version_differs == false"
+
+# The Admin carries an older Client: PCs are expected to run 0.0.1. The
+# payload folder is read on every call under OPENPISO_CLIENT_PAYLOAD_DIR.
+payload=${OPENPISO_CLIENT_PAYLOAD_DIR:?run via openpiso-run.sh}
+mkdir -p "$payload"
+bun "$here/fake-client-installer.ts" 0.0.1 "$payload/client-setup.exe"
+head -c 404 /dev/urandom >"$payload/client-setup.exe.sig"
+heartbeat hb-old-carried "$mac_old" 127.0.0.3 0.0.1
+owner_get dashboard-carried "$owner/web-admin/dashboard"
+pc_is "PC on the carried older Client is not marked" "$out/dashboard-carried.json" "$old" \
+  '.client_version == "0.0.1" and .client_version_differs == false'
+pc_is "PC on the Admin's own version is marked against the carried Client" "$out/dashboard-carried.json" "$same" \
+  ".client_version == \"$admin_version\" and .client_version_differs == true"
+bun "$here/shot.ts" "$jar" goto /admin/dashboard wait "PC Silent" shot dashboard-carried text dashboard-carried
+if grep -qF "Client not on the expected version" "$out/dashboard-carried.txt" && ! grep -qiF "differs from Admin" "$out/dashboard-carried.txt"; then
+  echo "ok   dashboard mark names the expected version, not the Admin's"
+else
+  echo "FAIL dashboard mark text ($out/dashboard-carried.txt)" >&2; failures=$((failures + 1))
+fi
 
 sqlite3 -readonly -json "$db" "SELECT id, client_version FROM pcs ORDER BY id" >"$out/sqlite-pcs.json"
 echo "sqlite: $(cat "$out/sqlite-pcs.json")"
