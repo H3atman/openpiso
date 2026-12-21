@@ -29,6 +29,9 @@
 # throwaway standard (non-admin) local user then tries, before and after the
 # update, every way to plant, replace or modify a file in the staging folder
 # the Guard runs the installer from; each attempt must be denied.
+# First the Admin carries the older Client itself, signed (a release that
+# changed nothing in the Client): the PC on that version must stay unmarked,
+# and the Guard must make no attempt and leave the Client's process alone.
 # Before the genuine update, the Admin offers three bad payloads, each to a
 # freshly restarted Guard and Client: the current installer signed with a key
 # made in this run, the installer cut in half with its genuine signature, and a
@@ -455,6 +458,45 @@ try {
         Copy-Item -Path $clientInstaller.FullName -Destination $signedInstaller -Force
         & bun --cwd (Join-Path $repoRoot "apps/client") tauri signer sign -f (Resolve-Path $UpdateKey) -p $UpdateKeyPassword $signedInstaller
         Add-Check "update_payload_signed" ($LASTEXITCODE -eq 0 -and (Test-Path "$signedInstaller.sig")) "$signedInstaller.sig"
+
+        # Carried Client already on the PC (ADR-0095's skip rule): a release
+        # that changed nothing in the Client carries an older Client installer,
+        # and the Admin names that version. With the PC on 0.0.1 and the Admin
+        # carrying that same 0.0.1 installer, signed, the PC list must not mark
+        # the PC, and over 30 s (three 10 s polls) the Guard must make no update
+        # attempt: no Client Update log line, no Update Cover, same Client.
+        $carriedOlder = Join-Path $signingDir "carried-older-setup.exe"
+        Copy-Item -Path (Find-InstallerIn $OlderClientDir).FullName -Destination $carriedOlder -Force
+        & bun --cwd (Join-Path $repoRoot "apps/client") tauri signer sign -f (Resolve-Path $UpdateKey) -p $UpdateKeyPassword $carriedOlder
+        Add-Check "carried_older_signed" ($LASTEXITCODE -eq 0 -and (Test-Path "$carriedOlder.sig")) "$carriedOlder.sig"
+        $carriedLogStart = @(Get-GuardLogLines).Count
+        $carriedIds = @(Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue | ForEach-Object Id | Sort-Object)
+        Set-Payload $carriedOlder "$carriedOlder.sig"
+        $carriedSeenIds = @{}
+        $carriedCover = $false
+        $carriedEnd = (Get-Date).AddSeconds(30)
+        while ((Get-Date) -lt $carriedEnd) {
+            if (Get-Process -Name "openpiso-update-cover" -ErrorAction SilentlyContinue) { $carriedCover = $true }
+            foreach ($id in @(Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue | ForEach-Object Id)) { $carriedSeenIds[$id] = $true }
+            Start-Sleep -Milliseconds 500
+        }
+        $carriedPc = (Invoke-RestMethod -Uri "$webAdmin/dashboard" -WebSession $web -UseBasicParsing -TimeoutSec 5).pcs |
+            Where-Object { $_.id -eq $approved.id } | Select-Object -First 1
+        Clear-Payload
+        $carriedIdsAfter = @(Get-Process -Name "openpiso-client" -ErrorAction SilentlyContinue | ForEach-Object Id | Sort-Object)
+        $carriedLines = @(Get-GuardLogLines | Select-Object -Skip $carriedLogStart | Where-Object { $_ -match "Client Update|Tamper Kill" })
+        $updateEvidence.carried_older = [ordered]@{
+            client_ids_before = $carriedIds
+            client_ids_seen = @($carriedSeenIds.Keys | Sort-Object)
+            client_ids_after = $carriedIdsAfter
+            update_cover_seen = $carriedCover
+            guard_log = $carriedLines
+            pc = $carriedPc
+        }
+        Add-Check "carried_older_not_marked" ($carriedPc.client_version -eq "0.0.1" -and $carriedPc.client_version_differs -eq $false) "PC JSON: client_version $($carriedPc.client_version), differs $($carriedPc.client_version_differs)"
+        Add-Check "carried_older_no_attempt" ($carriedLines.Count -eq 0) "Guard log lines matching 'Client Update|Tamper Kill' while 0.0.1 was carried: $($carriedLines -join ' / ')"
+        Add-Check "carried_older_no_update_cover" (-not $carriedCover) "no openpiso-update-cover process sampled"
+        Add-Check "carried_older_client_kept_its_process" ($carriedIds.Count -eq 1 -and $carriedSeenIds.Count -eq 1 -and $carriedSeenIds.ContainsKey($carriedIds[0]) -and "$carriedIdsAfter" -eq "$carriedIds") "Client process ids before $carriedIds, seen $($carriedSeenIds.Keys -join ','), after $carriedIdsAfter"
 
         # Bad payloads (#70). Each is the Admin's own version, so the Admin
         # offers it, and each must fail before the Client is touched.
