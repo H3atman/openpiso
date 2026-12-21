@@ -29,7 +29,10 @@ Source publication is now governed by ADR-0087.
   published under PolyForm Shield 1.0.0 (ADR-0087). The same release also
   includes the Client NSIS installer with its Guard service, for manual
   installation only (`perMachine`, UAC required). Client is never included
-  in `latest.json` and has no updater.
+  in `latest.json` and has no updater. (Since ADR-0095 the Client installer
+  also carries its minisign `.sig`, and a release that changed nothing in the
+  Client republishes the previous release's installer under its own, older
+  version name.)
 - **Signing:** the Admin updater installer is minisign-signed; the public key ships in the
   Admin config. The private key lives in GitHub secrets with an offline backup.
   Losing it strands every installed Admin.

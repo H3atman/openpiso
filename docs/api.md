@@ -1042,14 +1042,16 @@ inline advisory when the absolute value exceeds 60 seconds.
 
 Each PC also includes nullable `client_version`, the Client version it last
 reported in a Heartbeat, and `client_version_differs`, the Admin's verdict that
-this version is reported and differs from the Admin's own (ADR-0095). The mark
+this version is reported and differs from the version PCs should run: the
+Client the Admin carries, or the Admin's own version when it carries none
+(ADR-0095). The mark
 is for the Owner only; such a PC stays rentable. Web Admin shows both and
 computes neither.
 
 Each PC also includes `client_update_failed`: true when this PC's Guard last
 reported (`client_update_failed_version` on the Guard Poll) that its Client
-Update to the Admin's own version failed or left the Client on another
-version, and only while `client_version_differs` is true.
+Update to that version failed or left the Client on another version, and only
+while `client_version_differs` is true.
 
 `GET /api/pcs/:id`
 
@@ -1354,10 +1356,11 @@ never stored.
 `client_version` (Client Update,
 [ADR-0095](adr/0095-client-update-from-the-server-pc.md)) is present only when
 the PC has no session of any kind (no guest time, no signed-in account), the
-Admin carries a signature file, and the `ProductVersion` read from the version
-resource of the Client installer it carries equals the Admin's own version.
-A missing, incomplete or unreadable payload, or one of another version, names
-nothing. The Guard ignores a named version that is empty, longer than 64
+Admin carries a signature file. It is the `ProductVersion` read from the
+version resource of the Client installer the Admin carries: the Admin's own
+version, or an earlier one carried unchanged from a release that changed
+nothing in the Client. A missing, incomplete or unreadable payload, or one
+newer than the Admin (by SemVer precedence), names nothing. The Guard ignores a named version that is empty, longer than 64
 bytes, or has characters other than ASCII letters, digits, `.`, `-` and `+`.
 The installer and its signature are served byte for byte, streamed with an
 exact `Content-Length` (never chunked), on `GET /api/client-update/installer`

@@ -1,6 +1,6 @@
 # ADR-0095: Client Update from the Server PC, installed by the Client Guard
 
-- Status: Accepted
+- Status: Accepted; Rule and Source amended 2026-12-22 (skip rule)
 - Date: 2026-11-30
 - Deciders: shop owner (product)
 - Supersedes: [ADR-0086](0086-admin-app-update.md)'s "Clients keep their manual
@@ -24,12 +24,22 @@ boot.
 
 ## Decision
 
-- **Rule:** a PC's Client runs the exact version of the Admin it serves, upward
-  or downward. One workspace version, no compatibility matrix. If the downward
-  path proves unreliable in testing it becomes upgrade-only.
-- **Source:** the Admin installer carries the signed Client installer of its own
-  version and serves it on `:3210`. Updating the Admin is the whole remote
-  action; there is no second download from the internet.
+- **Rule (amended 2026-12-22):** a PC's Client runs the version of the Client
+  installer the Admin it serves carries, upward or downward. That is the
+  Admin's own version, or an earlier one when no release since changed
+  anything the Client build reads (the **skip rule**). Releases still share one
+  workspace version; a carried Client newer than the Admin cannot come from a
+  correct release, so the Admin names nothing. If the downward path proves
+  unreliable in testing it becomes upgrade-only. Reason for the amendment: of
+  the 17 releases before it, 9 changed nothing the Client build reads (by the
+  check below), yet each would have reinstalled the Client on every PC.
+- **Source (amended 2026-12-22):** the Admin installer carries a signed Client
+  installer and serves it on `:3210`. The release workflow builds and signs it
+  fresh, or, when `scripts/client-build-changed.ts` finds no change to the
+  Client's build inputs since the previous release, reuses that release's
+  installer and `.sig` once the signature verifies against the release key;
+  it never signs a downloaded installer. Updating the Admin is the whole
+  remote action; there is no second download from the internet.
 - **Actor:** the **Client Guard** performs the **Client Update**. It is already
   SYSTEM, already in the image, already launches the Client, and already polls
   the Admin. It runs the ordinary NSIS installer silently, which replaces the
@@ -64,7 +74,8 @@ boot.
   endpoint.
 - **Always on, shop-wide:** no setting, no staging, no per-PC trigger; all idle
   PCs update together. The PC list shows each PC's Client version and marks
-  mismatches and failed updates.
+  those not on the carried version (the Admin's own when it carries none) and
+  failed updates.
 - **Diskless:** identical mechanism, repeated every boot. The image is re-sealed
   only to refresh its baseline.
 
@@ -100,3 +111,11 @@ boot.
   refreshed.
 - A PC with no working Guard, or an Admin rolled back to a release that carries
   no Client, receives no Client Update.
+- With the skip rule, a release that changes nothing in the Client updates no
+  PC. The Client a PC runs can be older than the Admin, so its version alone
+  no longer says which Admin release it came with.
+- The skip rule trusts a short list of paths that feed no Client or Guard
+  build; a wrong entry would ship a stale Client. The list errs towards
+  "changed", which only costs a reinstall. Each release publishes the Client's
+  `.sig`; the first release with the skip rule has none to reuse and builds
+  fresh.

@@ -1985,8 +1985,9 @@ applied migrations exceed it cannot be opened by that release.
 
 ### Client Update **(decided)**
 
-Bringing a PC's Client to the exact version of the Admin it serves, using the
-signed Client that Admin carries. The **Client Guard** performs it without the
+Bringing a PC's Client to the version of the signed Client installer the Admin
+it serves carries: the Admin's own version, or an earlier one when releases
+since changed nothing in the Client. The **Client Guard** performs it without the
 Owner acting, and never during a session; on a **Diskless** PC it repeats every
 boot. Distinct from **App Update**, which is the Owner updating the Admin. See
 [ADR-0095](adr/0095-client-update-from-the-server-pc.md).

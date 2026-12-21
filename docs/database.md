@@ -119,13 +119,14 @@ Migration `0066_pc_client_version.sql` adds nullable `pcs.client_version`
 (ADR-0095). Each Client Heartbeat from a registered PC stores the version it
 carries; body-less Admin-side keepalives leave it untouched. NULL means the PC
 has never reported one. The `Pc` JSON derives `client_version_differs` from it
-(reported and not the Admin's own version). The column is diagnostic only: a
+(reported and not the version PCs should run: the carried Client's, else the
+Admin's own). The column is diagnostic only: a
 PC on a different version stays rentable, and no authority path reads it.
 
 Migration `0067_pc_client_update_failed.sql` adds nullable
 `pcs.client_update_failed_version` (ADR-0095): the version the PC's Guard last
 reported failing to reach on its Guard Poll, NULL when its poll carries none.
-The `Pc` JSON derives `client_update_failed` from it (it is the Admin's own
+The `Pc` JSON derives `client_update_failed` from it (it is that same expected
 version and `client_version_differs`). Diagnostic only, like `client_version`.
 
 ### Operational Audit Log Notices
