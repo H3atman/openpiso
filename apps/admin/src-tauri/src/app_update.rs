@@ -364,7 +364,8 @@ impl UpdateService {
     }
 
     /// Downloads and verifies the release, then parks it for `restart`. The
-    /// Admin keeps serving; no marker is written. Replaces any parked install.
+    /// Admin keeps serving; no marker is written. Replaces any parked install,
+    /// except that the same target already parked is reused, not downloaded.
     pub async fn prepare(
         &self,
         pool: &SqlitePool,
@@ -381,6 +382,12 @@ impl UpdateService {
             return Err(AppError::Conflict(
                 "App Update awaiting restart or acknowledgement".to_owned(),
             ));
+        }
+        if let Some(parked) = self.parked().as_mut().filter(|parked| {
+            parked.rollback == rollback && parked.release.version == release.version
+        }) {
+            parked.requested = true;
+            return Ok(());
         }
         match self.download(installer, &release, rollback).await {
             Ok(prepared) => {
@@ -525,11 +532,19 @@ impl UpdateService {
             })
             .collect();
         releases.sort_by(|(a, _), (b, _)| b.cmp_precedence(a));
+        // A downloaded update stays offered when a later check fails (offline),
+        // so the Owner can still install it through the usual gates.
         let available = releases
             .iter()
             .find(|(version, _)| version.cmp_precedence(&current).is_gt())
-            .map(|(_, release)| {
-                let mut release = release.clone();
+            .map(|(_, release)| release.clone())
+            .or_else(|| {
+                self.parked()
+                    .as_ref()
+                    .filter(|parked| !parked.rollback)
+                    .map(|parked| parked.release.clone())
+            })
+            .map(|mut release| {
                 release.raises_schema = release.schema_version > schema;
                 release
             });
@@ -626,6 +641,8 @@ pub mod testing {
         pub fail_prepare: bool,
         pub fail_install: bool,
         pub download_gate: Option<Arc<tokio::sync::Semaphore>>,
+        /// Counts `Installer::prepare` calls (downloads).
+        pub prepares: Arc<std::sync::atomic::AtomicUsize>,
         /// Counts `PreparedInstall::install` calls (installer launches).
         pub installs: Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -638,6 +655,8 @@ pub mod testing {
             progress: DownloadProgress,
         ) -> BoxFuture<'_, AppResult<Box<dyn PreparedInstall>>> {
             Box::pin(async move {
+                self.prepares
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 progress(25);
                 if let Some(gate) = &self.download_gate {
                     gate.acquire().await.expect("download gate").forget();

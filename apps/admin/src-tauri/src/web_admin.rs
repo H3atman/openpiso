@@ -11118,6 +11118,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn app_update_owner_installs_an_automatic_download_offline_through_the_schema_gate() {
+        let (_, newer) = update_fixture_versions();
+        let mut state = test_state().await;
+        let feed = Arc::new(crate::app_update::testing::FakeReleaseFeed(
+            std::sync::Mutex::new(Ok(vec![update_release(
+                &newer,
+                db::CURRENT_SCHEMA_VERSION + 1,
+            )])),
+        ));
+        state.release_feed = feed.clone();
+        let prepares = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let installs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        state.installer = Arc::new(crate::app_update::testing::FakeInstaller {
+            prepares: prepares.clone(),
+            installs: installs.clone(),
+            ..Default::default()
+        });
+        let address = spawn(state.clone()).await;
+        let client = reqwest::Client::new();
+        let auth = setup_and_token(&client, &address, "offline-install-pin").await;
+        let task = tokio::spawn(crate::app_update::run(
+            state.pool.clone(),
+            state.app_update.clone(),
+            state.release_feed.clone(),
+            state.installer.clone(),
+        ));
+        await_update_state(&client, &address, &auth, |body| {
+            body.get("downloadedVersion").is_some()
+        })
+        .await;
+        task.abort();
+        // The internet goes away: the Owner's check fails, the download stays offered.
+        *feed.0.lock().expect("feed") = Err("feed offline".to_owned());
+        let checked: serde_json::Value = client
+            .post(format!("http://{address}/web-admin/update/check"))
+            .owner(&auth)
+            .send()
+            .await
+            .expect("check")
+            .json()
+            .await
+            .expect("JSON");
+        assert_eq!(checked["lastError"], "internal error: feed offline");
+        assert_eq!(checked["available"]["version"], newer, "{checked}");
+        assert_eq!(checked["available"]["raisesSchema"], true);
+        let unacknowledged = client
+            .post(format!("http://{address}/web-admin/update/install"))
+            .owner(&auth)
+            .json(&serde_json::json!({ "version": newer }))
+            .send()
+            .await
+            .expect("unacknowledged install");
+        assert_eq!(unacknowledged.status(), StatusCode::BAD_REQUEST);
+        let installed = client
+            .post(format!("http://{address}/web-admin/update/install"))
+            .owner(&auth)
+            .json(&serde_json::json!({ "version": newer, "acknowledgeSchemaChange": true }))
+            .send()
+            .await
+            .expect("install");
+        assert_eq!(installed.status(), StatusCode::OK);
+        let body: serde_json::Value = installed.json().await.expect("install JSON");
+        assert_eq!(
+            body["ready"],
+            serde_json::json!({ "targetVersion": newer, "rollback": false })
+        );
+        assert!(body.get("downloadedVersion").is_none(), "{body}");
+        assert_eq!(
+            prepares.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the Owner's install reuses the automatic download"
+        );
+        client
+            .post(format!("http://{address}/web-admin/update/restart"))
+            .owner(&auth)
+            .send()
+            .await
+            .expect("restart")
+            .error_for_status()
+            .expect("restarted");
+        assert_eq!(installs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn app_update_feed_errors_are_state_and_successful_recheck_clears_them() {
         let (_, newer) = update_fixture_versions();
         let mut state = test_state().await;
