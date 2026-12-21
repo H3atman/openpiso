@@ -271,11 +271,12 @@ pub struct Pc {
     /// The Client version this PC last reported in a Heartbeat (ADR-0095);
     /// `None` until it reports one.
     pub client_version: Option<String>,
-    /// Whether that version differs from this Admin's. A differing PC stays
-    /// rentable; this is a mark for the Owner, never a gate.
+    /// Whether that version differs from the one this Admin expects PCs to
+    /// run: the Client it carries, or its own version when it carries none. A
+    /// differing PC stays rentable; this is a mark for the Owner, never a gate.
     pub client_version_differs: bool,
-    /// Whether this PC's Guard reported that its last Client Update to this
-    /// Admin's version failed. Shown only while the version still differs.
+    /// Whether this PC's Guard reported that its last Client Update to that
+    /// expected version failed. Shown only while the version still differs.
     pub client_update_failed: bool,
 }
 
@@ -334,7 +335,17 @@ pub struct PcRegisterInput {
 }
 
 impl From<PcRow> for Pc {
+    /// Marks the Client version against the one this Admin expects PCs to run
+    /// (ADR-0095), read once from the carried payload.
     fn from(value: PcRow) -> Self {
+        Self::from_row(value, &crate::client_update::expected_version())
+    }
+}
+
+impl Pc {
+    /// A PC from its row, its Client version marked against
+    /// `expected_client_version`.
+    pub fn from_row(value: PcRow, expected_client_version: &str) -> Self {
         let (
             id,
             name,
@@ -347,9 +358,9 @@ impl From<PcRow> for Pc {
         ) = value;
         let client_version_differs = client_version
             .as_deref()
-            .is_some_and(|version| version != env!("CARGO_PKG_VERSION"));
+            .is_some_and(|version| version != expected_client_version);
         let client_update_failed = client_version_differs
-            && client_update_failed_version.as_deref() == Some(env!("CARGO_PKG_VERSION"));
+            && client_update_failed_version.as_deref() == Some(expected_client_version);
         Self {
             id,
             name,
@@ -1832,6 +1843,39 @@ pub struct KioskLockState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pc_reporting(client_version: Option<&str>, failed_version: Option<&str>) -> PcRow {
+        (
+            "pc-01".to_owned(),
+            "PC 01".to_owned(),
+            "available".to_owned(),
+            0,
+            None,
+            None,
+            client_version.map(str::to_owned),
+            failed_version.map(str::to_owned),
+        )
+    }
+
+    #[test]
+    fn client_marks_compare_with_the_version_pcs_are_expected_to_run() {
+        // The Admin is 0.12.17 but carries Client 0.12.14 (the skip rule).
+        let on_carried = Pc::from_row(pc_reporting(Some("0.12.14"), None), "0.12.14");
+        assert!(!on_carried.client_version_differs);
+        assert!(!on_carried.client_update_failed);
+
+        let on_admins = Pc::from_row(pc_reporting(Some("0.12.17"), Some("0.12.14")), "0.12.14");
+        assert!(on_admins.client_version_differs);
+        assert!(on_admins.client_update_failed);
+
+        let failed_elsewhere =
+            Pc::from_row(pc_reporting(Some("0.12.13"), Some("0.12.17")), "0.12.14");
+        assert!(failed_elsewhere.client_version_differs);
+        assert!(!failed_elsewhere.client_update_failed);
+
+        let silent = Pc::from_row(pc_reporting(None, None), "0.12.14");
+        assert!(!silent.client_version_differs);
+    }
 
     #[test]
     fn kiosk_lock_state_serializes_for_the_frontend() {

@@ -1144,9 +1144,9 @@ async fn guard_state(
     }))
 }
 
-/// The Client version this PC should run (ADR-0095): the Admin's own, named
-/// only when the installer the Admin carries is that version and the PC has no
-/// session of any kind.
+/// The Client version this PC should run (ADR-0095): the version of the
+/// installer the Admin carries, named only while the PC has no session of any
+/// kind.
 /// The Admin alone decides timing; the Guard acts on what it is told.
 async fn client_version_for(
     state: &ServerState,
@@ -1165,7 +1165,7 @@ async fn client_version_for(
             return Ok(None);
         }
     }
-    Ok(Some(version.to_owned()))
+    Ok(Some(version))
 }
 
 async fn client_update_installer() -> Response {

@@ -12,6 +12,9 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use openpiso_core::guard::is_valid_client_version;
 
 pub const INSTALLER_FILE: &str = "client-setup.exe";
 pub const SIGNATURE_FILE: &str = "client-setup.exe.sig";
@@ -33,14 +36,39 @@ pub fn payload_file(name: &str) -> Option<PathBuf> {
     Some(payload_dir()?.join(name)).filter(|path| path.is_file())
 }
 
-/// The Client version this Admin offers: the version read from the installer
-/// it carries, and only when that is the Admin's own (one workspace version).
-/// `None` when the payload is missing, incomplete, unreadable or another
-/// version, so a packaging mistake never makes PCs reinstall. Blocking file IO.
-pub fn carried_version() -> Option<&'static str> {
-    payload_file(SIGNATURE_FILE)?;
-    let own = env!("CARGO_PKG_VERSION");
-    (installer_version(&payload_file(INSTALLER_FILE)?)? == own).then_some(own)
+/// The Client version this Admin offers: the version of the installer it
+/// carries, which a release that changed nothing in the Client keeps from an
+/// earlier release. `None` when the payload is missing, incomplete, unreadable
+/// or newer than this Admin (no correct release carries that), so a packaging
+/// mistake never makes PCs reinstall.
+///
+/// Only the Admin installer writes the payload, so it is read once. Under
+/// `OPENPISO_CLIENT_PAYLOAD_DIR` it is read on every call, because tests swap
+/// it while the Admin runs. Blocking file IO.
+pub fn carried_version() -> Option<String> {
+    static CARRIED: OnceLock<Option<String>> = OnceLock::new();
+    let read = || carried_version_in(&payload_dir()?, env!("CARGO_PKG_VERSION"));
+    if std::env::var_os("OPENPISO_CLIENT_PAYLOAD_DIR").is_some() {
+        return read();
+    }
+    CARRIED.get_or_init(read).clone()
+}
+
+/// The Client version PCs should run: the carried one, or this Admin's own
+/// when it carries none. Blocking file IO, as [`carried_version`].
+pub fn expected_version() -> String {
+    carried_version().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+}
+
+fn carried_version_in(dir: &Path, own: &str) -> Option<String> {
+    let file = |name: &str| Some(dir.join(name)).filter(|path| path.is_file());
+    file(SIGNATURE_FILE)?;
+    let carried = installer_version(&file(INSTALLER_FILE)?)?;
+    if !is_valid_client_version(&carried) {
+        return None;
+    }
+    let newer = semver::Version::parse(&carried).ok()? > semver::Version::parse(own).ok()?;
+    (!newer).then_some(carried)
 }
 
 /// The `ProductVersion` string of a Windows installer, which Tauri's NSIS
@@ -87,4 +115,84 @@ fn installer_version(path: &Path) -> Option<String> {
         .copied()
         .collect();
     String::from_utf16(&value).ok().filter(|v| !v.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The smallest PE whose `.rsrc` holds a `ProductVersion` string, as
+    /// Tauri's NSIS template writes it (`scripts/verify/fake-client-installer.ts`).
+    fn write_installer(dir: &Path, version: &str) {
+        let utf16 = |text: &str| -> Vec<u8> {
+            format!("{text}\0")
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        };
+        let mut rsrc = vec![0; 6];
+        rsrc.extend(utf16("ProductVersion"));
+        rsrc.extend([0; 2]);
+        rsrc.extend(utf16(version));
+        rsrc.extend([0; 16]);
+        let (pe, raw) = (0x40, 0x200);
+        let mut file = vec![0; raw];
+        file[..2].copy_from_slice(b"MZ");
+        file[0x3c..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        file[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        file[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes());
+        let section = pe + 24;
+        file[section..section + 5].copy_from_slice(b".rsrc");
+        file[section + 16..section + 20].copy_from_slice(&(rsrc.len() as u32).to_le_bytes());
+        file[section + 20..section + 24].copy_from_slice(&(raw as u32).to_le_bytes());
+        file.extend(rsrc);
+        std::fs::write(dir.join(INSTALLER_FILE), file).expect("installer");
+    }
+
+    fn payload(version: &str, signed: bool) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("payload dir");
+        write_installer(dir.path(), version);
+        if signed {
+            std::fs::write(dir.path().join(SIGNATURE_FILE), "sig").expect("signature");
+        }
+        dir
+    }
+
+    #[test]
+    fn names_a_carried_client_of_the_admins_own_version() {
+        let dir = payload("0.12.17", true);
+        assert_eq!(
+            carried_version_in(dir.path(), "0.12.17").as_deref(),
+            Some("0.12.17")
+        );
+    }
+
+    #[test]
+    fn names_a_carried_client_older_than_the_admin() {
+        let dir = payload("0.12.14", true);
+        assert_eq!(
+            carried_version_in(dir.path(), "0.12.17").as_deref(),
+            Some("0.12.14")
+        );
+    }
+
+    #[test]
+    fn names_nothing_for_a_carried_client_newer_than_the_admin() {
+        for newer in ["0.12.18", "0.13.0", "1.0.0"] {
+            let dir = payload(newer, true);
+            assert_eq!(carried_version_in(dir.path(), "0.12.17"), None, "{newer}");
+        }
+    }
+
+    #[test]
+    fn names_nothing_without_a_signature_or_with_an_invalid_version() {
+        let unsigned = payload("0.12.17", false);
+        assert_eq!(carried_version_in(unsigned.path(), "0.12.17"), None);
+        for invalid in ["0.12.x", "0.12.17 beta", "zero"] {
+            let dir = payload(invalid, true);
+            assert_eq!(carried_version_in(dir.path(), "0.12.17"), None, "{invalid}");
+        }
+        let empty = tempfile::tempdir().expect("empty dir");
+        assert_eq!(carried_version_in(empty.path(), "0.12.17"), None);
+    }
 }

@@ -29,11 +29,12 @@ export interface Pc {
   clock_difference_ms?: number | null;
   /** The Client version this PC last reported; null until it reports one. */
   client_version: string | null;
-  /** The Admin's verdict that this Client differs from its own version.
+  /** The Admin's verdict that this Client is not on the version PCs should
+   *  run (the Client the Admin carries, which may be older than the Admin).
    *  A mark only: the PC stays rentable (ADR-0095). */
   client_version_differs: boolean;
-  /** The Admin's verdict that this PC's last Client Update to the Admin's
-   *  version failed; only ever true while the version differs (ADR-0095). */
+  /** The Admin's verdict that this PC's last Client Update to that version
+   *  failed; only ever true while the version differs (ADR-0095). */
   client_update_failed: boolean;
 }
 

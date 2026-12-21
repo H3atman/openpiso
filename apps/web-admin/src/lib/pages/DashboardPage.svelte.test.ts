@@ -99,6 +99,25 @@ describe("Dashboard PC clock advisory", () => {
   });
 });
 
+describe("Dashboard Client version mark", () => {
+  it("does not claim the Client should run the Admin's own version", async () => {
+    document.body.innerHTML = "";
+    vi.clearAllMocks();
+    // The Admin may carry an older Client than itself (ADR-0095), so the
+    // Admin's verdict is the only truth the mark may state.
+    vi.mocked(api.getDashboard).mockResolvedValue({
+      ...dashboard,
+      pcs: [{ ...dashboard.pcs[0], client_version: "0.12.13", client_version_differs: true }, dashboard.pcs[1]],
+    });
+    const view = render(DashboardPage);
+
+    const mark = await waitFor(() => view.getByTestId("client-version-differs-pc-01"));
+    expect(mark.textContent?.trim()).toBe("Client not on the expected version");
+    expect(mark.textContent).not.toMatch(/Admin/);
+    expect(view.queryByTestId("client-version-differs-pc-02")).toBeNull();
+  });
+});
+
 describe("Dashboard today split", () => {
   it("shows Coin Sales, Voucher Sales and the total", async () => {
     document.body.innerHTML = "";

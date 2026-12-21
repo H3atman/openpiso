@@ -484,14 +484,16 @@
                           </Badge>
                         {/if}
                         {#if pc.client_version_differs}
-                          <!-- The Admin's verdict (ADR-0095); the PC stays rentable. -->
+                          <!-- The Admin's verdict (ADR-0095): not the Client it
+                               carries, which may be older than the Admin itself.
+                               The PC stays rentable. -->
                           <Badge
                             variant="outline"
                             class="border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-100"
                             data-testid="client-version-differs-{pc.id}"
                           >
                             <RefreshCwIcon aria-hidden="true" />
-                            Client differs from Admin
+                            Client not on the expected version
                           </Badge>
                         {/if}
                         {#if pc.client_update_failed}
