@@ -127,7 +127,7 @@ describe("Screen Feed socket", () => {
     sent: string[] = [];
     onopen: (() => void) | null = null;
     onclose: (() => void) | null = null;
-    onmessage: ((event: { data: ArrayBuffer }) => void) | null = null;
+    onmessage: ((event: { data: ArrayBuffer }) => Promise<void>) | null = null;
     constructor(readonly url: string) {
       FakeSocket.last = this;
     }
@@ -178,6 +178,42 @@ describe("Screen Feed socket", () => {
       JSON.stringify({ ack: "pc-01" }),
     ]);
     expect(shown).toEqual([["pc-01", "blob:1"]]);
+  });
+
+  it("releases a pending frame on close and ignores its late decode", async () => {
+    const api = await freshApi();
+    const onFrame = vi.fn();
+    let finish!: () => void;
+    const decoding = new Promise<void>((resolve) => (finish = resolve));
+    const feed = api.openScreenFeed({ onFrame, onEnd: vi.fn() }, () => decoding);
+    const socket = FakeSocket.last;
+    socket.open();
+    const pending = socket.onmessage?.({ data: frame("pc-01", "jpeg") });
+    feed.close();
+    expect(revoked).toEqual(["blob:1"]);
+    finish();
+    await pending;
+    expect(onFrame).not.toHaveBeenCalled();
+    expect(revoked).toEqual(["blob:1"]);
+    expect(socket.sent).toEqual([]);
+  });
+
+  it("keeps the last good frame per PC until replacement or remote close", async () => {
+    const api = await freshApi();
+    const decode = vi.fn().mockResolvedValue(undefined);
+    const feed = api.openScreenFeed({ onFrame: vi.fn(), onEnd: vi.fn() }, decode);
+    const socket = FakeSocket.last;
+    socket.open();
+    await socket.onmessage?.({ data: frame("pc-01", "first") });
+    await socket.onmessage?.({ data: frame("pc-02", "second") });
+    decode.mockRejectedValueOnce(new Error("bad JPEG"));
+    await socket.onmessage?.({ data: frame("pc-01", "bad") });
+    expect(revoked).toEqual(["blob:3"]);
+    await socket.onmessage?.({ data: frame("pc-01", "replacement") });
+    expect(revoked).toEqual(["blob:3", "blob:1"]);
+    socket.onclose?.();
+    feed.close();
+    expect(revoked.sort()).toEqual(["blob:1", "blob:2", "blob:3", "blob:4"]);
   });
 
   it("acknowledges a frame that fails to decode but never shows it", async () => {

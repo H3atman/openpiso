@@ -8,14 +8,14 @@ use tracing::warn;
 use crate::{
     audit::{self, NewAuditEvent},
     db::{
-        attendance, attendance_earning,
+        attendance_earning::{self, Purchase},
         coin_outcome::{self, AccountNotActive, BalanceTarget},
     },
     errors::{AppError, AppResult},
     models::{CoinEventInput, CoinSourceClaim, CoinTarget, CoinTransaction, TodayReport},
 };
 
-use chrono::{Local, Utc};
+use chrono::Local;
 use openpiso_core::report::ReportPeriod;
 
 pub const LOCAL_SERIAL_DEVICE_ID: &str = "central-terminal-serial";
@@ -389,28 +389,16 @@ async fn record_coin_event_inner(
     // the coin (ADR-0084). A guest target or a disabled feature writes zero
     // Attendance rows and the path behaves exactly as before.
     if let Some(account_id) = account_id {
-        let source_at = Utc::now();
-        let offset = attendance::host_offset();
-        if let Some(qualification) =
-            attendance::qualify_source(&mut transaction, source_at, offset).await?
-        {
-            attendance_earning::record_earning(
-                &mut transaction,
-                attendance_earning::EarningInput {
-                    account_id,
-                    source_audit_event_id: &audit_event_id,
-                    source_kind: attendance::SourceKind::AcceptedCoin,
-                    cents: input.amount_cents,
-                    source_at,
-                    offset,
-                    earning_date: qualification.earning_date,
-                    award: qualification.award,
-                    original_rejection_audit_event_id: None,
-                    trigger_pc_id: Some(pc_id),
-                },
-            )
-            .await?;
-        }
+        attendance_earning::record_purchase(
+            &mut transaction,
+            account_id,
+            pc_id,
+            &audit_event_id,
+            Purchase::AcceptedCoin {
+                amount_cents: input.amount_cents,
+            },
+        )
+        .await?;
     }
 
     sqlx::query(
@@ -471,6 +459,7 @@ async fn record_coin_event_inner(
 
 #[cfg(test)]
 mod tests {
+    use chrono::Utc;
     use sqlx::sqlite::SqlitePoolOptions;
 
     use super::*;

@@ -1,4 +1,4 @@
-use super::attendance::{settings_version_at, AwardSnapshot, SourceKind};
+use super::attendance::{self, settings_version_at, AwardSnapshot, SourceKind};
 use crate::{
     audit::{self, NewAuditEvent},
     errors::{AppError, AppResult},
@@ -9,6 +9,66 @@ use openpiso_core::{
     audit::{AuditActor, AuditOutcome},
 };
 use sqlx::{Sqlite, SqlitePool, Transaction};
+
+/// Only purchases qualify at commit time. Rejection Credits use the original
+/// rejection instant and its historical settings (ADR-0084).
+pub(super) enum Purchase {
+    AcceptedCoin { amount_cents: i64 },
+    SoldVoucher { face_value_cents: i64 },
+}
+
+pub(super) async fn record_purchase(
+    tx: &mut Transaction<'_, Sqlite>,
+    account_id: &str,
+    pc_id: &str,
+    source_audit_event_id: &str,
+    purchase: Purchase,
+) -> AppResult<()> {
+    record_purchase_at(
+        tx,
+        account_id,
+        pc_id,
+        source_audit_event_id,
+        purchase,
+        Utc::now(),
+        attendance::host_offset(),
+    )
+    .await
+}
+
+async fn record_purchase_at(
+    tx: &mut Transaction<'_, Sqlite>,
+    account_id: &str,
+    pc_id: &str,
+    source_audit_event_id: &str,
+    purchase: Purchase,
+    source_at: DateTime<Utc>,
+    offset: FixedOffset,
+) -> AppResult<()> {
+    let Some(qualification) = attendance::qualify_source(tx, source_at, offset).await? else {
+        return Ok(());
+    };
+    let (source_kind, cents) = match purchase {
+        Purchase::AcceptedCoin { amount_cents } => (SourceKind::AcceptedCoin, amount_cents),
+        Purchase::SoldVoucher { face_value_cents } => (SourceKind::SoldVoucher, face_value_cents),
+    };
+    record_earning(
+        tx,
+        EarningInput {
+            account_id,
+            source_audit_event_id,
+            source_kind,
+            cents,
+            source_at,
+            offset,
+            earning_date: qualification.earning_date,
+            award: qualification.award,
+            original_rejection_audit_event_id: None,
+            trigger_pc_id: Some(pc_id),
+        },
+    )
+    .await
+}
 
 /// Source event and frozen date data admitted by the earning transaction.
 pub struct EarningInput<'a> {
@@ -433,10 +493,7 @@ mod tests {
     use super::*;
     use crate::{
         audit::{self, NewAuditEvent},
-        db::{
-            attendance::{finalize_calendar_dates, qualify_source},
-            attendance_client, begin_immediate,
-        },
+        db::{attendance::finalize_calendar_dates, attendance_client, begin_immediate},
         errors::AppResult,
     };
     use chrono::{Datelike, Duration, FixedOffset, NaiveDate, TimeZone, Utc};
@@ -561,24 +618,16 @@ mod tests {
         event.account_id = Some(account_id);
         event.amount_cents = Some(amount_cents);
         let audit_event_id = audit::append(&mut tx, event).await?;
-        if let Some(qualification) = qualify_source(&mut tx, source_at, offset).await? {
-            record_earning(
-                &mut tx,
-                EarningInput {
-                    account_id,
-                    source_audit_event_id: &audit_event_id,
-                    source_kind: SourceKind::AcceptedCoin,
-                    cents: amount_cents,
-                    source_at,
-                    offset,
-                    earning_date: qualification.earning_date,
-                    award: qualification.award,
-                    original_rejection_audit_event_id: None,
-                    trigger_pc_id: Some("pc-01"),
-                },
-            )
-            .await?;
-        }
+        record_purchase_at(
+            &mut tx,
+            account_id,
+            "pc-01",
+            &audit_event_id,
+            Purchase::AcceptedCoin { amount_cents },
+            source_at,
+            offset,
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }
