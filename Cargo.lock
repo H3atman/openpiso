@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "client-guard"
-version = "0.12.17"
+version = "0.12.18"
 dependencies = [
  "openpiso-core",
  "serde",
@@ -2931,7 +2931,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openpiso-admin"
-version = "0.12.17"
+version = "0.12.18"
 dependencies = [
  "argon2",
  "auto-launch",
@@ -2970,7 +2970,7 @@ dependencies = [
 
 [[package]]
 name = "openpiso-client"
-version = "0.12.17"
+version = "0.12.18"
 dependencies = [
  "argon2",
  "axum",
@@ -2998,7 +2998,7 @@ dependencies = [
 
 [[package]]
 name = "openpiso-core"
-version = "0.12.17"
+version = "0.12.18"
 dependencies = [
  "chrono",
  "serde",
