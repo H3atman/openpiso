@@ -210,15 +210,6 @@ export async function prepareRelease(options: {
   );
   if (!(await Bun.file(installer).exists()) || !Bun.file(installer).size)
     throw new Error("Signed NSIS installer is missing");
-  const clientInstaller = join(
-    options.bundleDir,
-    `OpenPiso Client_${source.version}_x64-setup.exe`,
-  );
-  if (
-    !(await Bun.file(clientInstaller).exists()) ||
-    !Bun.file(clientInstaller).size
-  )
-    throw new Error("Client NSIS installer is missing");
   const documents = releaseDocuments({
     ...source,
     repository: options.repository,

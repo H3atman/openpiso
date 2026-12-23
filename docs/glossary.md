@@ -1982,3 +1982,21 @@ _Avoid_: downgrade, revert
 
 The highest database migration number an Admin release knows. A database whose
 applied migrations exceed it cannot be opened by that release.
+
+### Client Update **(decided)**
+
+Bringing a PC's Client to the version of the signed Client installer the Admin
+it serves carries: the Admin's own version, or an earlier one when releases
+since changed nothing in the Client. The **Client Guard** performs it without the
+Owner acting, and never during a session; on a **Diskless** PC it repeats every
+boot. Distinct from **App Update**, which is the Owner updating the Admin. See
+[ADR-0095](adr/0095-client-update-from-the-server-pc.md).
+_Avoid_: auto-update, remote update, client upgrade
+
+### Update Cover **(decided)**
+
+The plain full-screen notice that hides the whole desktop, taskbar included,
+on every display while a **Client Update** replaces the Client, so the PC is
+never usable between one **Fullscreen Lock** and the next. See
+[ADR-0095](adr/0095-client-update-from-the-server-pc.md).
+_Avoid_: standby, splash, loading screen

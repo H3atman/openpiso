@@ -1,8 +1,12 @@
 # Releasing Windows Installers and Admin App Updates
 
 Windows x64, stable releases. See [ADR-0086](adr/0086-admin-app-update.md).
-Admin has signed App Updates. The published Client installer includes Client Guard
-and remains manual-install only (`perMachine`, UAC); diskless images remain manual.
+Admin has signed App Updates. The Admin installer carries a signed Client
+installer, of its own version or, when nothing in the Client changed since, of an
+earlier release; each PC's Client Guard brings its Client to that version
+([ADR-0095](adr/0095-client-update-from-the-server-pc.md)). The published
+Client installer includes Client Guard and is still installed by hand once per PC
+(`perMachine`, UAC).
 Source is public under PolyForm Shield 1.0.0 (source-available, not OSI open
 source); installed Admins read public releases anonymously.
 
@@ -77,9 +81,10 @@ needed.
 
 After the push (skip with `--no-watch`) the command waits for that tag's
 `release.yml` run, prints its URL, and streams `gh run watch`. When it succeeds
-it verifies the public release: stable, not draft, latest, exactly the five
-assets below, and an anonymous `latest.json` whose Windows URL is this release's
-Admin installer, which must download. Any failure stops with the reason; a
+it verifies the public release: stable, not draft, latest, exactly the six
+assets below (the Client pair may carry an earlier version), and an anonymous
+`latest.json` whose Windows URL is this release's Admin installer, which must
+download. Any failure stops with the reason; a
 success points to the [Manual release gate](#manual-release-gate-real-windows-installation).
 
 CI:
@@ -96,16 +101,30 @@ CI:
    and agreement with `CURRENT_SCHEMA_VERSION`. Unregistered SQL files do not count.
    This is the highest `_openpiso_migrations.version` the tagged Admin can apply;
    no live shop database is opened by CI.
-5. Builds web admin, then Admin via `tauri-action`, with minisign secrets, NSIS
-   `currentUser`, and updater artifacts enabled. Then builds Client via the same
-   action and target, with `perMachine` NSIS and its Guard service. Client has no
-   updater artifacts and needs no updater signing environment. Both Cargo members
-   share `target/x86_64-pc-windows-msvc/release/bundle/nsis`.
+5. Builds web admin. Then `scripts/client-build-changed.ts` compares the previous
+   release's tag with this one: any changed path counts unless it is on its short
+   list of paths no Client or Guard build reads, and the version files count
+   unless only the two release versions differ. When nothing counts, and the
+   previous release has the Client installer and its `.sig`, and that signature
+   verifies against the Admin's public key (`stage-client-payload.ts reuse`, which
+   never signs), both are staged unchanged into `dist/client-update/` and the
+   Client build is skipped. In every other case (changed, no previous release,
+   missing asset, failed check, any error) CI builds the Client via `tauri-action`,
+   with `perMachine` NSIS and its Guard service; the Guard compiles in the Admin's
+   updater public key. `scripts/stage-client-payload.ts` then refuses the test-only
+   `OPENPISO_UPDATE_PUBKEY` override and a Guard that does not carry that key,
+   signs the Client installer with the minisign secrets, and verifies the
+   signature against the Admin's public key into `dist/client-update/`. Admin is
+   built last via the same action and target, with minisign secrets, NSIS
+   `currentUser`, updater artifacts enabled, and
+   `src-tauri/tauri.client-update.conf.json`, which installs that folder as
+   `client-update/` beside `openpiso-admin.exe`. Both Cargo members share
+   `target/x86_64-pc-windows-msvc/release/bundle/nsis`.
 6. Composes the body from the committed notes. When schema rose, adds a deterministic
    database-change / no cross-schema rollback warning. Schema regression is refused.
    The same final notes appear in the body and both manifests.
 7. Creates a **draft** in the source repo with `--verify-tag` (the trigger tag
-   must already exist), uploads all five assets, then publishes
+   must already exist), uploads all six assets, then publishes
    as stable and marks latest. Drafts stay invisible to installed Admins. Publication
    is serialized across tags; a published release is never overwritten by a rerun.
 
@@ -113,7 +132,13 @@ Each `vX.Y.Z` release contains:
 
 - `OpenPiso.Central.Terminal_X.Y.Z_x64-setup.exe`
 - `OpenPiso.Central.Terminal_X.Y.Z_x64-setup.exe.sig`
-- `OpenPiso.Client_X.Y.Z_x64-setup.exe` (manual install, includes Guard; no `.sig`)
+- `OpenPiso.Client_W_x64-setup.exe` (manual install, includes Guard)
+- `OpenPiso.Client_W_x64-setup.exe.sig` (the Client Update signature)
+
+`W` is `X.Y.Z` when the Client was built for this release, or the earlier
+version of a Client carried unchanged, under its own name, so the next
+release can reuse it too. A previous release without the Client `.sig` (those
+before the skip rule) is never reused: CI builds the Client fresh.
 
 GitHub stores uploaded names with spaces replaced by dots; `latest.json` must use
 the stored name, or the updater download returns 404.
@@ -140,7 +165,7 @@ releases as its baseline, not legacy releases.
 Focused helper verification:
 
 ```bash
-bun test scripts/prepare-release.test.ts
+bun test scripts/prepare-release.test.ts scripts/client-build-changed.test.ts scripts/stage-client-payload.test.ts
 # If installed:
 actionlint .github/workflows/release.yml
 ```
@@ -192,7 +217,7 @@ The production tag must carry the permanent production public key and feed.
       refused before install. Confirm a failed install leaves the old version and
       reports failure in Diagnostics/Owner result; capture evidence.
 - [ ] Inspect the public release after CI: stable, latest, exactly the intended
-      five assets, matching versions/schema/notes, anonymous download works. Verify a
+      six assets, matching versions/schema/notes, anonymous download works. Verify a
       test shop detects this release before declaring the rollout complete.
 
 ## Offline sideloading / initial adoption
@@ -207,8 +232,10 @@ Existing 0.11.x shops without the updater need **one manual sideload** of an
 updater-enabled installer first. Offline shops may keep sideloading; turn off
 automatic checks on metered/restricted connections. See
 [installation](installation.md#admin-app-update-adr-0086) and its Pre-Migration
-Backup recovery procedure. App Updates never install Client or Client Guard;
-download the Client installer from the same release and install it manually.
+Backup recovery procedure. An App Update never installs the Client itself: the
+updated Admin carries the new Client, and each PC's Client Guard installs it
+(Client Update, ADR-0095). The first release with Client Update still has to be
+installed by hand on each PC (and the diskless image re-saved once).
 
 ## Forking / your own releases
 

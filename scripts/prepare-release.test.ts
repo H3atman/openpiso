@@ -54,18 +54,8 @@ test("CI helper writes publishable files from tagged source and signed bundle", 
       outputDir: join(rootDir, "publish"),
       pubDate: "2026-10-13T12:00:00Z",
     };
-    const clientInstaller = join(
-      rootDir,
-      "bundle/OpenPiso Client_0.12.0_x64-setup.exe",
-    );
-    await expect(prepareRelease(options)).rejects.toThrow(
-      "Client NSIS installer is missing",
-    );
-    await Bun.write(clientInstaller, "");
-    await expect(prepareRelease(options)).rejects.toThrow(
-      "Client NSIS installer is missing",
-    );
-    await Bun.write(clientInstaller, "client installer fixture");
+    // No Client in the bundle: a release that changed nothing in the Client
+    // carries the previous release's installer (ADR-0095), staged apart.
     await prepareRelease(options);
     const latest = await Bun.file(join(rootDir, "publish/latest.json")).json();
     expect(Object.keys(latest.platforms)).toEqual(["windows-x86_64"]);

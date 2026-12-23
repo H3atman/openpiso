@@ -1,4 +1,4 @@
-# Shared by coin-insert.sh, sales-calendar.sh, sales-collections.sh and
+# Shared by coin-insert.sh, client-version.sh, sales-calendar.sh, sales-collections.sh and
 # resellers.sh: `. "$here/lib.sh"` after the script's own argument and clock
 # checks. Sets the run's endpoints and throwaway secrets, and defines the call
 # and expect helpers. Set `call_peek=<bytes>` first to echo more of each body.

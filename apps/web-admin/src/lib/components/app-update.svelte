@@ -328,8 +328,9 @@
           />
         </div>
         <p class="text-muted-foreground">
-          On startup and every 6 hours. Turning this off prevents automatic
-          outbound checks; Check now still works.
+          On startup and every 6 hours, downloading a found update so it can be
+          installed offline. Turning this off prevents automatic outbound
+          checks and downloads; Check now still works.
         </p>
       {/if}
       <Button onclick={check} disabled={checking || busy}
@@ -372,14 +373,19 @@
         </p>
       {/if}
       {#if update?.available}
+        {@const downloaded =
+          update.downloadedVersion === update.available.version}
         <h3>v{update.available.version}</h3>
+        {#if downloaded}
+          <p class="text-muted-foreground">Downloaded, ready to install</p>
+        {/if}
         <ReleaseNotes notes={update.available.notes} />
         {#if update.ready && !update.ready.rollback && update.ready.targetVersion === update.available.version}
           <!-- Downloaded: the restart control above replaces these. -->
         {:else if confirmInstall}
           <p>
-            Download v{update.available.version}? The Admin keeps running until
-            you restart it.
+            {downloaded ? "Install" : "Download"} v{update.available.version}?
+            The Admin keeps running until you restart it.
           </p>
           {#if update.available.raisesSchema}
             <p class="text-destructive">
@@ -397,7 +403,7 @@
             </label>
           {/if}
           <Button onclick={() => installOrRollback(false)} disabled={!canInstall}
-            >Download update</Button
+            >{downloaded ? "Confirm install" : "Download update"}</Button
           >
           <Button
             variant="outline"

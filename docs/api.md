@@ -1040,6 +1040,19 @@ Returns all visible PCs (the dashboard's PC list). Each PC includes nullable
 A positive value means the Client clock is behind; Web Admin shows a standing
 inline advisory when the absolute value exceeds 60 seconds.
 
+Each PC also includes nullable `client_version`, the Client version it last
+reported in a Heartbeat, and `client_version_differs`, the Admin's verdict that
+this version is reported and differs from the version PCs should run: the
+Client the Admin carries, or the Admin's own version when it carries none
+(ADR-0095). The mark
+is for the Owner only; such a PC stays rentable. Web Admin shows both and
+computes neither.
+
+Each PC also includes `client_update_failed`: true when this PC's Guard last
+reported (`client_update_failed_version` on the Guard Poll) that its Client
+Update to that version failed or left the Client on another version, and only
+while `client_version_differs` is true.
+
 `GET /api/pcs/:id`
 
 Returns one PC or `404` when the ID is unknown. Owner/web-admin only —
@@ -1319,6 +1332,12 @@ Request body:
   batch, so Admin may append the same lines twice. A poll without
   `forwarded` behaves exactly as it did before the widening, including
   "stay on" for an unknown MAC.
+- `client_update_failed_version` — optional (ADR-0095): the version the Guard
+  was named and its last Client Update failed to bring the Client to. Absent
+  when there is no such failure, including once the Client reaches the named
+  version. Admin stores it for a registered PC (a poll without it clears it)
+  and derives the `Pc` JSON's `client_update_failed` from it; it never changes
+  the answer.
 
 Response:
 
@@ -1333,6 +1352,19 @@ an error — a Guard that cannot be identified is never left guessing. The one
 exception is a poll that carries a `forwarded` batch from such a sender, which
 is refused with `401` so its lines are never acknowledged for something Admin
 never stored.
+
+`client_version` (Client Update,
+[ADR-0095](adr/0095-client-update-from-the-server-pc.md)) is present only when
+the PC has no session of any kind (no guest time, no signed-in account), the
+Admin carries a signature file. It is the `ProductVersion` read from the
+version resource of the Client installer the Admin carries: the Admin's own
+version, or an earlier one carried unchanged from a release that changed
+nothing in the Client. A missing, incomplete or unreadable payload, or one
+newer than the Admin (by SemVer precedence), names nothing. The Guard ignores a named version that is empty, longer than 64
+bytes, or has characters other than ASCII letters, digits, `.`, `-` and `+`.
+The installer and its signature are served byte for byte, streamed with an
+exact `Content-Length` (never chunked), on `GET /api/client-update/installer`
+and `GET /api/client-update/installer.sig` (`404` when absent).
 
 The endpoint resolves the PC read-only by MAC. Unlike the heartbeat it can
 never create, bind, or rebind a `pcs` row, and it writes no session, money,
@@ -2918,6 +2950,18 @@ State uses camelCase:
   Startup and six-hour ticks read this persisted preference before checking;
   disabling suppresses automatic checks, not explicit Check now requests.
   GET and PUT never fetch releases. Check and preference routes never install.
+- An automatic check that offers `available` also downloads and verifies it
+  at once, unless an App Update is in progress, `ready`, awaiting restart or
+  acknowledgement, or that version is already downloaded. While it runs, GET
+  shows `download` as for an install. Afterwards state includes optional
+  `downloadedVersion: string` (omitted otherwise); it is not `ready`, and
+  restart returns `409` until the Owner installs that version through
+  `POST /web-admin/update/install`, which then returns `ready` without
+  downloading again. A failed automatic check or download is retried after 15
+  minutes; it is logged only, with no audit, Run Record result or
+  `lastResult`. Explicit Check now never downloads. The download is held in
+  memory only; while it is held, a failed check keeps offering it as
+  `available`, so install works offline.
 - POST appends `app_update_checked` with the `admin` actor, success/failure
   outcome, and `{ "error": string | null }` metadata. PUT commits
   `app_update_auto_check_changed` and `{ "enabled": bool }` atomically with the
@@ -2941,8 +2985,9 @@ Install and Compatible Rollback:
 - After successful preparation, state includes optional
   `ready: { "targetVersion": string, "rollback": bool }` until restart; it is
   omitted otherwise. The verified installer is held in memory only, so an
-  Admin restart by other means discards it. Preparing again replaces it (and
-  clears it at the start of the new download).
+  Admin restart by other means discards it. Preparing the same target again
+  reuses it; preparing another target replaces it (and clears it at the start
+  of the new download).
 - The Installer seam is two-phase: `prepare(Release, rollback, progress)`
   downloads/verifies and returns a `PreparedInstall`, which Rust parks as
   `ready`. Only `POST /web-admin/update/restart` commits the restart marker

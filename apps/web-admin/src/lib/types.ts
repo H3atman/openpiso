@@ -27,6 +27,15 @@ export interface Pc {
   last_seen_at: string | null;
   /** Admin receipt time minus the latest Client clock reading. */
   clock_difference_ms?: number | null;
+  /** The Client version this PC last reported; null until it reports one. */
+  client_version: string | null;
+  /** The Admin's verdict that this Client is not on the version PCs should
+   *  run (the Client the Admin carries, which may be older than the Admin).
+   *  A mark only: the PC stays rentable (ADR-0095). */
+  client_version_differs: boolean;
+  /** The Admin's verdict that this PC's last Client Update to that version
+   *  failed; only ever true while the version differs (ADR-0095). */
+  client_update_failed: boolean;
 }
 
 /** Outcome of an Owner Sign-Out. `signed_out: false` means the session had
@@ -1281,6 +1290,8 @@ export interface AppUpdateState {
   download?: { targetVersion: string; percent: number };
   /** A downloaded, verified installer waiting for the Owner's restart. */
   ready?: { targetVersion: string; rollback: boolean };
+  /** Downloaded by an automatic check; Install still applies its gates. */
+  downloadedVersion?: string;
   lastResult?: { from: string; to: string; ok: boolean };
 }
 

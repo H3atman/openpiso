@@ -353,14 +353,28 @@ export async function release(options: ReleaseOptions): Promise<void> {
   }
   // GitHub stores uploaded names with spaces replaced by dots.
   const installer = `OpenPiso.Central.Terminal_${nextVersion}_x64-setup.exe`;
+  const assetNames = published.assets.map(({ name }) => name);
+  // A release that changed nothing in the Client carries an earlier release's
+  // Client installer under its own name (ADR-0095); never a newer one.
+  const notNewer = (version: string) => {
+    const [a, b] = [version, nextVersion].map((v) => v.split(".").map(Number));
+    return (a[0] - b[0] || a[1] - b[1] || a[2] - b[2]) <= 0;
+  };
+  const clientInstaller =
+    assetNames.find((name) => {
+      const version = /^OpenPiso\.Client_(\d+\.\d+\.\d+)_x64-setup\.exe$/.exec(
+        name,
+      )?.[1];
+      return version !== undefined && notNewer(version);
+    }) ?? `OpenPiso.Client_${nextVersion}_x64-setup.exe`;
   const expectedAssets = [
     installer,
     `${installer}.sig`,
-    `OpenPiso.Client_${nextVersion}_x64-setup.exe`,
+    clientInstaller,
+    `${clientInstaller}.sig`,
     "latest.json",
     "release.json",
   ];
-  const assetNames = published.assets.map(({ name }) => name);
   const missingAssets = expectedAssets.filter(
     (name) => !assetNames.includes(name),
   );

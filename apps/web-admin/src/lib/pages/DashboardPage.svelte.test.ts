@@ -44,6 +44,9 @@ const dashboard: DashboardSnapshot = {
       active_session: null,
       last_seen_at: "2026-08-10 12:00:00",
       clock_difference_ms: 61_000,
+      client_version: null,
+      client_version_differs: false,
+      client_update_failed: false,
     },
     {
       id: "pc-02",
@@ -57,6 +60,9 @@ const dashboard: DashboardSnapshot = {
       active_session: null,
       last_seen_at: "2026-08-10 12:00:00",
       clock_difference_ms: 60_000,
+      client_version: null,
+      client_version_differs: false,
+      client_update_failed: false,
     },
   ],
   recent_transactions: [],
@@ -90,6 +96,25 @@ describe("Dashboard PC clock advisory", () => {
     expect(
       view.queryByText("Client clock is 1 min behind the Admin clock."),
     ).toBeNull();
+  });
+});
+
+describe("Dashboard Client version mark", () => {
+  it("does not claim the Client should run the Admin's own version", async () => {
+    document.body.innerHTML = "";
+    vi.clearAllMocks();
+    // The Admin may carry an older Client than itself (ADR-0095), so the
+    // Admin's verdict is the only truth the mark may state.
+    vi.mocked(api.getDashboard).mockResolvedValue({
+      ...dashboard,
+      pcs: [{ ...dashboard.pcs[0], client_version: "0.12.13", client_version_differs: true }, dashboard.pcs[1]],
+    });
+    const view = render(DashboardPage);
+
+    const mark = await waitFor(() => view.getByTestId("client-version-differs-pc-01"));
+    expect(mark.textContent?.trim()).toBe("Client not on the expected version");
+    expect(mark.textContent).not.toMatch(/Admin/);
+    expect(view.queryByTestId("client-version-differs-pc-02")).toBeNull();
   });
 });
 

@@ -268,7 +268,31 @@ pub struct Pc {
     /// Signed Admin receipt time minus the Client's reported Unix time. A
     /// positive value means the Client clock is behind the Admin clock.
     pub clock_difference_ms: Option<i64>,
+    /// The Client version this PC last reported in a Heartbeat (ADR-0095);
+    /// `None` until it reports one.
+    pub client_version: Option<String>,
+    /// Whether that version differs from the one this Admin expects PCs to
+    /// run: the Client it carries, or its own version when it carries none. A
+    /// differing PC stays rentable; this is a mark for the Owner, never a gate.
+    pub client_version_differs: bool,
+    /// Whether this PC's Guard reported that its last Client Update to that
+    /// expected version failed. Shown only while the version still differs.
+    pub client_update_failed: bool,
 }
+
+/// One `pcs` row as the PC reads select it: id, name, status,
+/// remaining_seconds, last_seen_at, clock_difference_ms, client_version,
+/// client_update_failed_version.
+pub type PcRow = (
+    String,
+    String,
+    String,
+    i64,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PcSettings {
@@ -310,21 +334,49 @@ pub struct PcRegisterInput {
     pub registered_ip: Option<String>,
 }
 
-impl From<(String, String, String, i64, Option<String>, Option<i64>)> for Pc {
-    fn from(value: (String, String, String, i64, Option<String>, Option<i64>)) -> Self {
+impl From<PcRow> for Pc {
+    /// Marks the Client version against the one this Admin expects PCs to run
+    /// (ADR-0095), read once from the carried payload.
+    fn from(value: PcRow) -> Self {
+        Self::from_row(value, &crate::client_update::expected_version())
+    }
+}
+
+impl Pc {
+    /// A PC from its row, its Client version marked against
+    /// `expected_client_version`.
+    pub fn from_row(value: PcRow, expected_client_version: &str) -> Self {
+        let (
+            id,
+            name,
+            status,
+            remaining_seconds,
+            last_seen_at,
+            clock_difference_ms,
+            client_version,
+            client_update_failed_version,
+        ) = value;
+        let client_version_differs = client_version
+            .as_deref()
+            .is_some_and(|version| version != expected_client_version);
+        let client_update_failed = client_version_differs
+            && client_update_failed_version.as_deref() == Some(expected_client_version);
         Self {
-            id: value.0,
-            name: value.1,
-            status: value.2,
-            remaining_seconds: value.3,
-            guest_remaining_seconds: value.3,
+            id,
+            name,
+            status,
+            remaining_seconds,
+            guest_remaining_seconds: remaining_seconds,
             timer_mode: TimerMode::Guest,
             active_session: None,
             shop_status: None,
             power_state: PowerState::Active,
             shutdown_grace_seconds: crate::db::DEFAULT_SHUTDOWN_GRACE_SECONDS,
-            last_seen_at: value.4,
-            clock_difference_ms: value.5,
+            last_seen_at,
+            clock_difference_ms,
+            client_version,
+            client_version_differs,
+            client_update_failed,
         }
     }
 }
@@ -1094,6 +1146,11 @@ pub struct GuardStateInput {
     /// PC identity comes from the MAC header, never from here.
     #[serde(default)]
     pub forwarded: Option<GuardForwardedLines>,
+    /// The version at which the Guard's last Client Update failed or left
+    /// the Client on another version (ADR-0095). Absent once the Client
+    /// reaches the version it was named, and from Guards older than this field.
+    #[serde(default)]
+    pub client_update_failed_version: Option<String>,
 }
 
 /// The wire form of the batch one Guard Poll carries. The body carries only
@@ -1115,6 +1172,10 @@ pub struct GuardStateResponse {
     pub decided_at: Option<String>,
     /// Seconds the Guard should wait before polling again.
     pub poll_interval_secs: u64,
+    /// The Client version this PC should run (ADR-0095). Present only while
+    /// the Admin carries a Client and the PC has no session of any kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1782,6 +1843,39 @@ pub struct KioskLockState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pc_reporting(client_version: Option<&str>, failed_version: Option<&str>) -> PcRow {
+        (
+            "pc-01".to_owned(),
+            "PC 01".to_owned(),
+            "available".to_owned(),
+            0,
+            None,
+            None,
+            client_version.map(str::to_owned),
+            failed_version.map(str::to_owned),
+        )
+    }
+
+    #[test]
+    fn client_marks_compare_with_the_version_pcs_are_expected_to_run() {
+        // The Admin is 0.12.17 but carries Client 0.12.14 (the skip rule).
+        let on_carried = Pc::from_row(pc_reporting(Some("0.12.14"), None), "0.12.14");
+        assert!(!on_carried.client_version_differs);
+        assert!(!on_carried.client_update_failed);
+
+        let on_admins = Pc::from_row(pc_reporting(Some("0.12.17"), Some("0.12.14")), "0.12.14");
+        assert!(on_admins.client_version_differs);
+        assert!(on_admins.client_update_failed);
+
+        let failed_elsewhere =
+            Pc::from_row(pc_reporting(Some("0.12.13"), Some("0.12.17")), "0.12.14");
+        assert!(failed_elsewhere.client_version_differs);
+        assert!(!failed_elsewhere.client_update_failed);
+
+        let silent = Pc::from_row(pc_reporting(None, None), "0.12.14");
+        assert!(!silent.client_version_differs);
+    }
 
     #[test]
     fn kiosk_lock_state_serializes_for_the_frontend() {

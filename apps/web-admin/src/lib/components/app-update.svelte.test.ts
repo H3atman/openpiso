@@ -350,6 +350,43 @@ describe("App Update", () => {
       }),
     );
   });
+  it("shows an automatic download and still installs through the schema gate", async () => {
+    const downloaded = {
+      ...current,
+      available: release,
+      downloadedVersion: "0.12.0",
+    };
+    vi.mocked(api.getAppUpdate).mockResolvedValue(downloaded);
+    vi.mocked(api.installAppUpdate).mockResolvedValue({
+      ...current,
+      available: release,
+      ready: { targetVersion: "0.12.0", rollback: false },
+    });
+    render(AppUpdateHarness);
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Update available · v0.12.0" }),
+    );
+    expect(screen.getByText("Downloaded, ready to install")).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Restart and install" }),
+    ).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Install" }));
+    const confirm = screen.getByRole("button", { name: "Confirm install" });
+    expect(confirm.hasAttribute("disabled")).toBe(true);
+    await userEvent.click(
+      screen.getByRole("checkbox", { name: "I understand" }),
+    );
+    await userEvent.click(confirm);
+    await waitFor(() =>
+      expect(api.installAppUpdate).toHaveBeenCalledWith({
+        version: "0.12.0",
+        acknowledgeSchemaChange: true,
+      }),
+    );
+    expect(
+      await screen.findByRole("button", { name: "Restart and install" }),
+    ).toBeTruthy();
+  });
   it("shows the installed version, then the offered version after Check now", async () => {
     vi.mocked(api.checkAppUpdate).mockResolvedValue({
       ...current,

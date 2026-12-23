@@ -35,6 +35,10 @@ pub struct UpdateState {
     pub download: Option<Download>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ready: Option<Ready>,
+    /// Downloaded and verified by an automatic check, not yet installed by
+    /// the Owner; the install route turns it into `ready` without the network.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downloaded_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_result: Option<UpdateResult>,
 }
@@ -47,8 +51,12 @@ pub struct Ready {
     pub rollback: bool,
 }
 
+/// `requested` is false for an automatic download: `restart` refuses it until
+/// the Owner has passed the install route's gates for that version.
 struct ParkedInstall {
-    ready: Ready,
+    release: Release,
+    rollback: bool,
+    requested: bool,
     prepared: Box<dyn PreparedInstall>,
 }
 
@@ -356,7 +364,8 @@ impl UpdateService {
     }
 
     /// Downloads and verifies the release, then parks it for `restart`. The
-    /// Admin keeps serving; no marker is written. Replaces any parked install.
+    /// Admin keeps serving; no marker is written. Replaces any parked install,
+    /// except that the same target already parked is reused, not downloaded.
     pub async fn prepare(
         &self,
         pool: &SqlitePool,
@@ -374,29 +383,18 @@ impl UpdateService {
                 "App Update awaiting restart or acknowledgement".to_owned(),
             ));
         }
-        *self.parked() = None;
-        let download = self.download.clone();
-        let target_version = release.version.clone();
-        let progress = Arc::new(move |percent: u8| {
-            *download
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Download {
-                target_version: target_version.clone(),
-                percent: percent.min(100),
-            });
-        });
-        let prepared = installer.prepare(release.clone(), rollback, progress).await;
-        *self
-            .download
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        match prepared {
+        if let Some(parked) = self.parked().as_mut().filter(|parked| {
+            parked.rollback == rollback && parked.release.version == release.version
+        }) {
+            parked.requested = true;
+            return Ok(());
+        }
+        match self.download(installer, &release, rollback).await {
             Ok(prepared) => {
                 *self.parked() = Some(ParkedInstall {
-                    ready: Ready {
-                        target_version: release.version,
-                        rollback,
-                    },
+                    release,
+                    rollback,
+                    requested: true,
                     prepared,
                 });
                 Ok(())
@@ -415,6 +413,65 @@ impl UpdateService {
         }
     }
 
+    /// Clears any parked install, then downloads and verifies with progress.
+    async fn download(
+        &self,
+        installer: &dyn Installer,
+        release: &Release,
+        rollback: bool,
+    ) -> AppResult<Box<dyn PreparedInstall>> {
+        *self.parked() = None;
+        let download = self.download.clone();
+        let target_version = release.version.clone();
+        let progress = Arc::new(move |percent: u8| {
+            *download
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Download {
+                target_version: target_version.clone(),
+                percent: percent.min(100),
+            });
+        });
+        let prepared = installer.prepare(release.clone(), rollback, progress).await;
+        *self
+            .download
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        prepared
+    }
+
+    /// Automatic checks download the offered update ahead of the Owner's
+    /// Install and park it unrequested. Does nothing while another App Update
+    /// is in progress, ready or awaiting restart, or when it is already here.
+    /// A failure is the caller's to log; it is not an App Update result.
+    pub async fn download_offered(
+        &self,
+        pool: &SqlitePool,
+        installer: &dyn Installer,
+    ) -> AppResult<()> {
+        let schema = db::app_update::schema_version(pool).await?;
+        let Some(release) = self.offers(schema).await?.0 else {
+            return Ok(());
+        };
+        let Ok(_installing) = self.installing.try_lock() else {
+            return Ok(());
+        };
+        if db::app_update::restart_marker(pool).await?.is_some()
+            || self.parked().as_ref().is_some_and(|parked| {
+                parked.requested || (!parked.rollback && parked.release.version == release.version)
+            })
+        {
+            return Ok(());
+        }
+        let prepared = self.download(installer, &release, false).await?;
+        *self.parked() = Some(ParkedInstall {
+            release,
+            rollback: false,
+            requested: false,
+            prepared,
+        });
+        Ok(())
+    }
+
     /// Commits the restart marker and audit, then hands the parked installer
     /// off. In production a successful handoff exits the Admin.
     pub async fn restart(
@@ -426,16 +483,18 @@ impl UpdateService {
             .installing
             .try_lock()
             .map_err(|_| AppError::Conflict("App Update already in progress".to_owned()))?;
-        let parked = self
-            .parked()
-            .take()
-            .ok_or_else(|| AppError::Conflict("No App Update is ready to install".to_owned()))?;
+        let parked = {
+            let mut parked = self.parked();
+            parked
+                .take_if(|parked| parked.requested)
+                .ok_or_else(|| AppError::Conflict("No App Update is ready to install".to_owned()))?
+        };
         let marker = RestartMarker {
             from_version: env!("CARGO_PKG_VERSION").to_owned(),
-            target_version: parked.ready.target_version,
+            target_version: parked.release.version,
             started_at: Utc::now(),
         };
-        db::app_update::begin_install(pool, &marker, parked.ready.rollback).await?;
+        db::app_update::begin_install(pool, &marker, parked.rollback).await?;
         let result = parked.prepared.install().await;
         if result.is_err() {
             self.startup(pool, records).await?;
@@ -458,17 +517,10 @@ impl UpdateService {
         last_error
     }
 
-    pub async fn state(
-        &self,
-        pool: &SqlitePool,
-        sessions: &SessionStore,
-    ) -> AppResult<UpdateState> {
-        let current_version = env!("CARGO_PKG_VERSION");
-        let current = semver::Version::parse(current_version)
+    /// The offered App Update (`available`) and the Compatible Rollbacks.
+    async fn offers(&self, schema: i64) -> AppResult<(Option<Release>, Vec<Release>)> {
+        let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))
             .map_err(|error| AppError::Internal(format!("invalid binary version: {error}")))?;
-        let schema = db::app_update::schema_version(pool).await?;
-        let auto_check = db::app_update::auto_check(pool).await?;
-        let pcs = sessions.enrich_pcs(db::pcs(pool).await?).await;
         let checked = self.checked.read().await;
         let mut releases: Vec<_> = checked
             .releases
@@ -480,11 +532,19 @@ impl UpdateService {
             })
             .collect();
         releases.sort_by(|(a, _), (b, _)| b.cmp_precedence(a));
+        // A downloaded update stays offered when a later check fails (offline),
+        // so the Owner can still install it through the usual gates.
         let available = releases
             .iter()
             .find(|(version, _)| version.cmp_precedence(&current).is_gt())
-            .map(|(_, release)| {
-                let mut release = release.clone();
+            .map(|(_, release)| release.clone())
+            .or_else(|| {
+                self.parked()
+                    .as_ref()
+                    .filter(|parked| !parked.rollback)
+                    .map(|parked| parked.release.clone())
+            })
+            .map(|mut release| {
                 release.raises_schema = release.schema_version > schema;
                 release
             });
@@ -498,8 +558,32 @@ impl UpdateService {
                 release
             })
             .collect();
+        Ok((available, rollbacks))
+    }
+
+    pub async fn state(
+        &self,
+        pool: &SqlitePool,
+        sessions: &SessionStore,
+    ) -> AppResult<UpdateState> {
+        let schema = db::app_update::schema_version(pool).await?;
+        let auto_check = db::app_update::auto_check(pool).await?;
+        let pcs = sessions.enrich_pcs(db::pcs(pool).await?).await;
+        let (available, rollbacks) = self.offers(schema).await?;
+        let (ready, downloaded_version) = match self.parked().as_ref() {
+            Some(parked) if parked.requested => (
+                Some(Ready {
+                    target_version: parked.release.version.clone(),
+                    rollback: parked.rollback,
+                }),
+                None,
+            ),
+            Some(parked) => (None, Some(parked.release.version.clone())),
+            None => (None, None),
+        };
+        let checked = self.checked.read().await;
         Ok(UpdateState {
-            current_version: current_version.to_owned(),
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
             current_schema_version: schema,
             auto_check,
             last_checked_at: checked.last_checked_at,
@@ -513,20 +597,37 @@ impl UpdateService {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
-            ready: self.parked().as_ref().map(|parked| parked.ready.clone()),
+            ready,
+            downloaded_version,
         })
     }
 }
 
-/// Startup and six-hour automatic checks run independently of session timers.
-pub async fn run(pool: SqlitePool, service: Arc<UpdateService>, feed: Arc<dyn ReleaseFeed>) {
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 60 * 60));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+/// Startup and six-hour automatic checks run independently of session timers;
+/// each downloads the offered update ahead of the Owner (never installs it).
+/// A failed check or download (usually offline) is retried after 15 minutes.
+pub async fn run(
+    pool: SqlitePool,
+    service: Arc<UpdateService>,
+    feed: Arc<dyn ReleaseFeed>,
+    installer: Arc<dyn Installer>,
+) {
+    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+    let mut wait = std::time::Duration::ZERO;
     loop {
-        interval.tick().await;
+        tokio::time::sleep(wait).await;
+        wait = INTERVAL;
         match db::app_update::auto_check(&pool).await {
             Ok(true) => {
-                service.check(feed.as_ref()).await;
+                if let Some(error) = service.check(feed.as_ref()).await {
+                    tracing::warn!(target: "openpiso_admin_lib::app_update", "automatic App Update check failed: {error}");
+                    wait = RETRY;
+                } else if let Err(error) = service.download_offered(&pool, installer.as_ref()).await
+                {
+                    tracing::warn!(target: "openpiso_admin_lib::app_update", "automatic App Update download failed: {error}");
+                    wait = RETRY;
+                }
             }
             Ok(false) => {}
             Err(error) => {
@@ -546,6 +647,8 @@ pub mod testing {
         pub fail_prepare: bool,
         pub fail_install: bool,
         pub download_gate: Option<Arc<tokio::sync::Semaphore>>,
+        /// Counts `Installer::prepare` calls (downloads).
+        pub prepares: Arc<std::sync::atomic::AtomicUsize>,
         /// Counts `PreparedInstall::install` calls (installer launches).
         pub installs: Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -558,6 +661,8 @@ pub mod testing {
             progress: DownloadProgress,
         ) -> BoxFuture<'_, AppResult<Box<dyn PreparedInstall>>> {
             Box::pin(async move {
+                self.prepares
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 progress(25);
                 if let Some(gate) = &self.download_gate {
                     gate.acquire().await.expect("download gate").forget();
