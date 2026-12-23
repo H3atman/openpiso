@@ -79,12 +79,13 @@
     feed = openScreenFeed({
       onOpen: report,
       onFrame: (pcId, url) => {
-        const previous = frames[pcId];
         frames[pcId] = { url, at: Date.now() };
-        if (previous) URL.revokeObjectURL(previous.url);
       },
       // The Admin closes the feed when Screen Monitoring is turned off.
-      onEnd: () => (ended = true),
+      onEnd: () => {
+        frames = {};
+        ended = true;
+      },
     });
 
     void loadTiles();
@@ -97,7 +98,6 @@
       document.removeEventListener("visibilitychange", report);
       observer?.disconnect();
       feed?.close();
-      Object.values(frames).forEach((frame) => URL.revokeObjectURL(frame.url));
     };
   });
 </script>

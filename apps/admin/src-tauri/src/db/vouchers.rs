@@ -3,7 +3,7 @@ use serde_json::json;
 use sqlx::{Sqlite, SqlitePool};
 use uuid::Uuid;
 
-use super::{attendance, attendance_earning};
+use super::attendance_earning::{self, Purchase};
 use crate::{
     audit::{self, NewAuditEvent},
     errors::{AppError, AppResult},
@@ -347,28 +347,14 @@ pub async fn redeem_voucher(
     // card links its audit event so the contribution guard can verify the
     // amount (ADR-0084). Promo vouchers and a disabled feature write nothing.
     if is_sold {
-        let source_at = chrono::Utc::now();
-        let offset = attendance::host_offset();
-        if let Some(qualification) =
-            attendance::qualify_source(&mut transaction, source_at, offset).await?
-        {
-            attendance_earning::record_earning(
-                &mut transaction,
-                attendance_earning::EarningInput {
-                    account_id,
-                    source_audit_event_id: &audit_event_id,
-                    source_kind: attendance::SourceKind::SoldVoucher,
-                    cents: face_value_cents,
-                    source_at,
-                    offset,
-                    earning_date: qualification.earning_date,
-                    award: qualification.award,
-                    original_rejection_audit_event_id: None,
-                    trigger_pc_id: Some(pc_id),
-                },
-            )
-            .await?;
-        }
+        attendance_earning::record_purchase(
+            &mut transaction,
+            account_id,
+            pc_id,
+            &audit_event_id,
+            Purchase::SoldVoucher { face_value_cents },
+        )
+        .await?;
     }
 
     transaction.commit().await?;
@@ -847,7 +833,7 @@ mod tests {
         account_id: &str,
     ) -> AppResult<Vec<(String, i64)>> {
         Ok(sqlx::query_as(
-            "SELECT source_kind, cents FROM attendance_contributions WHERE account_id = ?",
+            "SELECT source_kind, cents FROM attendance_contributions WHERE account_id = ? ORDER BY admission_sequence",
         )
         .bind(account_id)
         .fetch_all(pool)
@@ -895,9 +881,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reseller_voucher_contributes_its_face_value() -> AppResult<()> {
+    async fn coin_and_reseller_voucher_face_value_earn_one_attendance_check_in() -> AppResult<()> {
+        use crate::models::{CoinEventInput, CoinSourceClaim, CoinTarget};
+
         let pool = test_pool().await?;
-        crate::test_utils::enable_attendance(&pool, 2, chrono::Utc::now(), 2_000, 3_600).await?;
+        crate::test_utils::enable_attendance(&pool, 2, chrono::Utc::now(), 3_500, 3_600).await?;
         let reseller = crate::db::resellers::create_reseller(
             &pool,
             &crate::db::resellers::ResellerInput {
@@ -928,13 +916,31 @@ mod tests {
             .clone();
         let buyer = test_account(&pool, "reseller-attendance").await?;
 
-        redeem_voucher(&pool, &buyer.id, "pc-01", &card).await?;
+        crate::db::coins::record_coin_event(
+            &pool,
+            &CoinEventInput {
+                pc_id: "pc-01".to_owned(),
+                amount_cents: 1_000,
+                pulse_count: Some(10),
+                timestamp: None,
+            },
+            CoinTarget::Account {
+                account_id: &buyer.id,
+            },
+            &CoinSourceClaim::Simulator,
+            None,
+        )
+        .await?;
+        assert_eq!(account_check_ins(&pool, &buyer.id).await?, 0);
 
-        // Attendance counts the 2,500 Face Value the customer paid, not the
-        // 1,500 Reseller Price the shop received, so it crosses 2,000.
+        // Only the Face Value reaches 3,500 together with the coin.
+        redeem_voucher(&pool, &buyer.id, "pc-01", &card).await?;
         assert_eq!(
             account_contributions(&pool, &buyer.id).await?,
-            vec![("sold_voucher_redeemed".to_owned(), 2_500)]
+            vec![
+                ("coin_accepted".to_owned(), 1_000),
+                ("sold_voucher_redeemed".to_owned(), 2_500)
+            ]
         );
         assert_eq!(account_check_ins(&pool, &buyer.id).await?, 1);
         Ok(())

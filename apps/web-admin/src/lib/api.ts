@@ -1086,7 +1086,7 @@ export function getScreenTiles(): Promise<ScreenTile[]> {
 
 /** What the Screens page hears from its viewer socket. */
 export interface ScreenFeedHandlers {
-  /** A frame of `pcId` decoded; the caller now owns (and revokes) `url`. */
+  /** The feed owns this URL until the next good frame for this PC or feed close. */
   onFrame: (pcId: string, url: string) => void;
   /** The socket is open: report what is on screen. */
   onOpen?: () => void;
@@ -1123,26 +1123,58 @@ export function openScreenFeed(
   const send = (message: unknown) => {
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
   };
+
+  const pending = new Set<string>();
+  const current = new Map<string, string>();
+  let closed = false;
+
+  function releaseFrames() {
+    closed = true;
+    for (const url of pending) URL.revokeObjectURL(url);
+    pending.clear();
+    for (const url of current.values()) URL.revokeObjectURL(url);
+    current.clear();
+  }
+
   socket.onopen = () => handlers.onOpen?.();
-  socket.onclose = () => handlers.onEnd();
+  socket.onclose = () => {
+    releaseFrames();
+    handlers.onEnd();
+  };
   socket.onmessage = async (event: MessageEvent<ArrayBuffer>) => {
+    if (closed) return;
     const bytes = new Uint8Array(event.data);
     const idLength = bytes[0];
     const pcId = new TextDecoder().decode(bytes.subarray(1, 1 + idLength));
     const url = URL.createObjectURL(
       new Blob([bytes.subarray(1 + idLength)], { type: "image/jpeg" }),
     );
+    pending.add(url);
+    let decoded = false;
     try {
       await decode(url);
-      handlers.onFrame(pcId, url);
+      decoded = true;
     } catch {
+      // Keep the last good picture and acknowledge the failed frame below.
+    }
+    if (closed) return;
+    pending.delete(url);
+    if (decoded) {
+      const previous = current.get(pcId);
+      current.set(pcId, url);
+      if (previous) URL.revokeObjectURL(previous);
+      handlers.onFrame(pcId, url);
+    } else {
       URL.revokeObjectURL(url);
     }
     send({ ack: pcId });
   };
   return {
     report: (visible, enlarged) => send({ visible, enlarged }),
-    close: () => socket.close(),
+    close: () => {
+      releaseFrames();
+      socket.close();
+    },
   };
 }
 

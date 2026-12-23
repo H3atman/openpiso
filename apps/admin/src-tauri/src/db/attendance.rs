@@ -245,10 +245,10 @@ pub struct SourceQualification {
     pub award: AwardSnapshot,
 }
 
-/// Resolve whether an accepted coin earns: Attendance must be enabled, the
+/// Resolve whether an accepted coin or redeemed sold Voucher earns: Attendance must be enabled, the
 /// Account live at commit (the caller holds the transaction that wrote the
 /// source event), and the server-fixed local date must overlap effective Shop
-/// Open. The coin itself qualifies at commit time even while the shop is
+/// Open. The purchase qualifies at commit time even while the shop is
 /// currently closed; a clock regression maps it onto the last open date.
 /// Returns `None` when Attendance is disabled or the date is ineligible.
 pub async fn qualify_source(
